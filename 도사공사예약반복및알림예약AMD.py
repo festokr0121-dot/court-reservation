@@ -27,6 +27,20 @@ AUTO_START_AFTER_FIRST_CLICK_DELAY_SEC = 0.1
 AUTO_START_NOT_PERIOD_CHECK_X = 665
 AUTO_START_NOT_PERIOD_CHECK_Y = 207
 AUTO_START_NOT_PERIOD_COLOR = (0, 0, 0)
+AUTO_START_NOT_PERIOD_EXTRA_COLORS = [
+    (11, 87, 208),
+]
+AUTO_START_NOT_PERIOD_EXTRA_COLOR_TOL = 10
+AUTO_START_NOT_PERIOD_CONFIRM_HITS = 2
+AUTO_START_NOT_PERIOD_CONFIRM_GAP_SEC = 0.02
+AUTO_START_NOT_PERIOD_MAX_RETRY_CYCLES = 8
+AUTO_START_NOT_PERIOD_USE_HOVER_MOVE = False
+AUTO_START_STARTUP_POPUP_CHECK_X = 665
+AUTO_START_STARTUP_POPUP_CHECK_Y = 207
+AUTO_START_STARTUP_POPUP_COLORS = [
+    (11, 87, 208),
+]
+AUTO_START_STARTUP_POPUP_COLOR_TOL = 10
 AUTO_START_LOADING_CHECK_X = 56
 AUTO_START_LOADING_CHECK_Y = 60
 AUTO_START_LOADING_COLOR = (39, 35, 32)
@@ -3291,6 +3305,7 @@ def wait_for_auto_start_response():
     deadline = started_at + AUTO_START_LOADING_TIMEOUT_SEC
     loading_started = None
     popup_hover_ready = False
+    not_period_hits = 0
     while True:
         if emergency_stop:
             return "STOP"
@@ -3328,7 +3343,7 @@ def wait_for_auto_start_response():
             if not safe_sleep(AUTO_START_AFTER_LOADING_DELAY_SEC):
                 return "STOP"
             return "READY"
-        if not popup_hover_ready:
+        if AUTO_START_NOT_PERIOD_USE_HOVER_MOVE and not popup_hover_ready:
             pyautogui.moveTo(
                 AUTO_START_NOT_PERIOD_CHECK_X,
                 AUTO_START_NOT_PERIOD_CHECK_Y,
@@ -3336,7 +3351,13 @@ def wait_for_auto_start_response():
             )
             popup_hover_ready = True
         if detect_auto_start_not_period_color():
-            return "RETRY"
+            not_period_hits += 1
+            if not_period_hits >= AUTO_START_NOT_PERIOD_CONFIRM_HITS:
+                return "RETRY"
+            if not safe_sleep(AUTO_START_NOT_PERIOD_CONFIRM_GAP_SEC):
+                return "STOP"
+            continue
+        not_period_hits = 0
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             result = "LOADING_TIMEOUT" if loading_started is not None else "NO_LOADING"
@@ -3355,7 +3376,71 @@ def detect_auto_start_not_period_color():
         AUTO_START_NOT_PERIOD_CHECK_X,
         AUTO_START_NOT_PERIOD_CHECK_Y,
     )
-    return color == AUTO_START_NOT_PERIOD_COLOR
+    if color == AUTO_START_NOT_PERIOD_COLOR:
+        print(
+            "[AUTO-START-NOT-PERIOD] detected "
+            f"coord=({AUTO_START_NOT_PERIOD_CHECK_X},{AUTO_START_NOT_PERIOD_CHECK_Y}) "
+            f"RGB={color} reason=base-exact"
+        )
+        return True
+    for target in AUTO_START_NOT_PERIOD_EXTRA_COLORS:
+        if color_close(
+            color[0],
+            color[1],
+            color[2],
+            target,
+            tol=AUTO_START_NOT_PERIOD_EXTRA_COLOR_TOL,
+        ):
+            print(
+                "[AUTO-START-NOT-PERIOD] detected "
+                f"coord=({AUTO_START_NOT_PERIOD_CHECK_X},{AUTO_START_NOT_PERIOD_CHECK_Y}) "
+                f"RGB={color} target={target} tol={AUTO_START_NOT_PERIOD_EXTRA_COLOR_TOL}"
+            )
+            return True
+    return False
+
+
+def clear_auto_start_startup_popup():
+    """자동 시작 직전에만 팝업 색상을 감지해 닫는다(마우스 이동 감지 없음)."""
+    rgb = fast_pixel(
+        AUTO_START_STARTUP_POPUP_CHECK_X,
+        AUTO_START_STARTUP_POPUP_CHECK_Y,
+    )
+    matched_target = None
+    for target in AUTO_START_STARTUP_POPUP_COLORS:
+        if color_close(
+            rgb[0],
+            rgb[1],
+            rgb[2],
+            target,
+            tol=AUTO_START_STARTUP_POPUP_COLOR_TOL,
+        ):
+            matched_target = target
+            break
+
+    print(
+        "[AUTO-START-POPUP-CHECK] "
+        f"coord=({AUTO_START_STARTUP_POPUP_CHECK_X},{AUTO_START_STARTUP_POPUP_CHECK_Y}) "
+        f"RGB={rgb} targets={AUTO_START_STARTUP_POPUP_COLORS} "
+        f"tol={AUTO_START_STARTUP_POPUP_COLOR_TOL} matched={matched_target is not None}"
+    )
+
+    if matched_target is None:
+        return "NONE"
+
+    print(
+        "[AUTO-START-POPUP] 감지 "
+        f"coord=({AUTO_START_STARTUP_POPUP_CHECK_X},{AUTO_START_STARTUP_POPUP_CHECK_Y}) "
+        f"RGB={rgb} target={matched_target} -> 클릭"
+    )
+    logged_click(
+        AUTO_START_STARTUP_POPUP_CHECK_X,
+        AUTO_START_STARTUP_POPUP_CHECK_Y,
+        action="auto-start startup-popup close",
+    )
+    if not safe_sleep(AUTO_START_RETRY_CLICK_DELAY_SEC):
+        return "STOP"
+    return "CLEARED"
 
 
 def parse_reservation_date_text(value):
@@ -3677,6 +3762,7 @@ def start_on_enter(event=None, from_auto=False, from_f2=False, pending_only=Fals
         target_year, target_month = target_calendar_month
 
         attempt = 0
+        not_period_retry_cycles = 0
         while True:
             if emergency_stop:
                 status.set("⚠ ESC로 취소됨")
@@ -3684,6 +3770,13 @@ def start_on_enter(event=None, from_auto=False, from_f2=False, pending_only=Fals
 
             attempt += 1
             status.set(f"자동 시작흐름 실행 중... ({attempt})")
+
+            startup_popup_result = clear_auto_start_startup_popup()
+            if startup_popup_result == "STOP":
+                status.set("⚠ ESC로 취소됨")
+                return
+            if startup_popup_result == "CLEARED":
+                status.set("자동 시작 팝업 감지/정리 완료 → 관내예약 클릭 진행")
 
             # Click once, retry once only if the loading indicator never appears.
             response = "NO_LOADING"
@@ -3722,13 +3815,26 @@ def start_on_enter(event=None, from_auto=False, from_f2=False, pending_only=Fals
                 return
 
             if response == "RETRY":
+                not_period_retry_cycles += 1
+                if not_period_retry_cycles > AUTO_START_NOT_PERIOD_MAX_RETRY_CYCLES:
+                    print(
+                        "[AUTO-START] not-period-popup 재시도 한도 도달 "
+                        f"({AUTO_START_NOT_PERIOD_MAX_RETRY_CYCLES}) -> 카운터 초기화 후 계속 진행"
+                    )
+                    not_period_retry_cycles = 1
                 status.set("예약 기간 아님 감지 → (665, 207) 클릭 후 1번부터 재시작")
-                print("[AUTO-START] coord=(665,207) RGB=(0,0,0) → 클릭 후 1번 재시작")
+                print(
+                    "[AUTO-START] coord=(665,207) not-period-popup 감지 "
+                    f"→ 클릭 후 1번 재시작 ({not_period_retry_cycles}/"
+                    f"{AUTO_START_NOT_PERIOD_MAX_RETRY_CYCLES})"
+                )
                 logged_click(AUTO_START_NOT_PERIOD_CHECK_X, AUTO_START_NOT_PERIOD_CHECK_Y)
-                if not safe_sleep(AUTO_START_RETRY_CLICK_DELAY_SEC):
+                if not safe_sleep(0.5):
                     status.set("⚠ ESC로 취소됨")
                     return
                 continue
+
+            not_period_retry_cycles = 0
 
             if response == "STOP":
                 status.set("⚠ ESC로 취소됨")
