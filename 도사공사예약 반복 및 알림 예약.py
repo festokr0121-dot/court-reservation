@@ -27,7 +27,7 @@ AUTO_START_AFTER_FIRST_CLICK_DELAY_SEC = 0.1
 AUTO_START_NOT_PERIOD_CHECK_X = 665
 AUTO_START_NOT_PERIOD_CHECK_Y = 207
 AUTO_START_NOT_PERIOD_COLOR = (0, 0, 0)
-AUTO_START_NOT_PERIOD_COLORS = (AUTO_START_NOT_PERIOD_COLOR, (36, 104, 212))
+AUTO_START_NOT_PERIOD_COLORS = (AUTO_START_NOT_PERIOD_COLOR, (11, 87, 208))
 AUTO_START_LOADING_CHECK_X = 56
 AUTO_START_LOADING_CHECK_Y = 60
 AUTO_START_LOADING_COLOR = (39, 35, 32)
@@ -35,7 +35,7 @@ AUTO_START_LOADING_COLOR_TOL = 10
 AUTO_START_LOADING_POLL_SEC = 0.005
 AUTO_START_LOADING_TIMEOUT_SEC = 10.0
 AUTO_START_AFTER_LOADING_DELAY_SEC = 0.1
-AUTO_START_RETRY_CLICK_DELAY_SEC = 0.1
+AUTO_START_RETRY_CLICK_DELAY_SEC = 0.5
 AUTO_START_NEXT_MONTH_CLICK_X = 682
 AUTO_START_NEXT_MONTH_CLICK_Y = 675
 AUTO_START_AFTER_NEXT_CLICK_DELAY_SEC = 0.1
@@ -3463,14 +3463,15 @@ def check_ready_color_limited(max_try=5):
 
 
 def wait_for_auto_start_response():
-    """Monitor loading and retry colors together within one 10-second deadline."""
+    """Check retry colors before loading on each polling iteration."""
     started_at = time.monotonic()
     deadline = started_at + AUTO_START_LOADING_TIMEOUT_SEC
     loading_started = None
-    popup_hover_ready = False
     while True:
         if emergency_stop:
             return "STOP"
+        if detect_auto_start_not_period_color():
+            return "RETRY"
         color = fast_pixel(AUTO_START_LOADING_CHECK_X, AUTO_START_LOADING_CHECK_Y)
         now = time.monotonic()
         if now > deadline:
@@ -3501,18 +3502,17 @@ def wait_for_auto_start_response():
                 f"elapsed={now - loading_started:.3f}s "
                 f"total_elapsed={now - started_at:.3f}s RGB={color}"
             )
-            if not safe_sleep(AUTO_START_AFTER_LOADING_DELAY_SEC):
-                return "STOP"
-            return "READY"
-        if not popup_hover_ready:
-            pyautogui.moveTo(
-                AUTO_START_NOT_PERIOD_CHECK_X,
-                AUTO_START_NOT_PERIOD_CHECK_Y,
-                _pause=False,
-            )
-            popup_hover_ready = True
-        if detect_auto_start_not_period_color():
-            return "RETRY"
+            ready_at = time.monotonic() + AUTO_START_AFTER_LOADING_DELAY_SEC
+            while True:
+                if emergency_stop:
+                    return "STOP"
+                if detect_auto_start_not_period_color():
+                    return "RETRY"
+                remaining = ready_at - time.monotonic()
+                if remaining <= 0:
+                    return "READY"
+                if not safe_sleep(min(AUTO_START_LOADING_POLL_SEC, remaining)):
+                    return "STOP"
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             result = "LOADING_TIMEOUT" if loading_started is not None else "NO_LOADING"
@@ -3532,8 +3532,9 @@ def detect_auto_start_not_period_color():
         AUTO_START_NOT_PERIOD_CHECK_Y,
     )
     if color in AUTO_START_NOT_PERIOD_COLORS:
+        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
         print(
-            "[AUTO-START-RETRY-COLOR] "
+            f"[AUTO-START-RETRY-COLOR] {timestamp} "
             f"coord=({AUTO_START_NOT_PERIOD_CHECK_X},{AUTO_START_NOT_PERIOD_CHECK_Y}) "
             f"RGB={color} result=MATCH"
         )
