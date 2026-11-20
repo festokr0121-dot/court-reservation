@@ -8,6 +8,8 @@ import colorsys
 import math
 import random
 import re
+from collections import deque
+from typing import Union
 import tkinter as tk
 from tkinter import ttk
 import pyautogui
@@ -18,6 +20,11 @@ from tkcalendar import Calendar
 # 실행 방식(더블클릭/IDE 실행 등)에 따라 현재 작업 폴더가 달라져도
 # 항상 이 스크립트가 있는 폴더에 설정 파일을 저장/불러오기 하도록 고정한다.
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+POPUP_LOG_DIR = os.path.join(BASE_DIR, "popup_logs")
+_popup_log_lock = threading.Lock()
+_manual_recovery_trace = None
+_manual_recent_events = deque(maxlen=300)
+MANUAL_RECENT_EVENT_MAX_AGE_SEC = 120.0
 REFRESH_FOCUS_X = 766
 REFRESH_FOCUS_Y = 373
 REFRESH_PRE_F5_DELAY_SEC = 0.25
@@ -27,7 +34,8 @@ AUTO_START_AFTER_FIRST_CLICK_DELAY_SEC = 0.1
 AUTO_START_NOT_PERIOD_CHECK_X = 665
 AUTO_START_NOT_PERIOD_CHECK_Y = 207
 AUTO_START_NOT_PERIOD_COLOR = (0, 0, 0)
-AUTO_START_NOT_PERIOD_COLORS = (AUTO_START_NOT_PERIOD_COLOR, (11, 87, 208))
+AUTO_START_RETRY_BLUE_COLOR = (11, 87, 208)
+AUTO_START_NOT_PERIOD_COLORS = (AUTO_START_NOT_PERIOD_COLOR, AUTO_START_RETRY_BLUE_COLOR)
 AUTO_START_LOADING_CHECK_X = 56
 AUTO_START_LOADING_CHECK_Y = 60
 AUTO_START_LOADING_COLOR = (39, 35, 32)
@@ -41,8 +49,12 @@ AUTO_START_NEXT_MONTH_CLICK_Y = 675
 AUTO_START_AFTER_NEXT_CLICK_DELAY_SEC = 0.1
 AUTO_START_AFTER_PAGE_DOWN_DELAY_SEC = 0.15
 MANUAL_START_AFTER_PAGE_DOWN_DELAY_SEC = 0.15
+MANUAL_START_RETRY_AFTER_PAGE_UP_DELAY_SEC = 1.0
+MANUAL_STALL_BEFORE_PAGE_UP_DELAY_SEC = 1.0
+MANUAL_STALL_FAILURE_LIMIT = 3
 MANUAL_START_POPUP_CLOSE_TIMEOUT_SEC = 1.0
 MANUAL_POPUP_RECLICK_DELAY_SEC = 0.1
+MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC = 1.0
 MANUAL_ERROR_POPUP_POSITION = (665, 207)
 MANUAL_ERROR_POPUP_COLOR = (39, 35, 32)
 MANUAL_ERROR_POPUP_HOVER_COLOR = (0, 0, 0)
@@ -76,6 +88,13 @@ PAYMENT_WINDOW_OPEN_FINAL_TIMEOUT_SEC = 1.0
 WINDOW_DETECT_POLL_INTERVAL_SEC = 0.005
 SAFE_SLEEP_TICK_SEC = 1.0 / 120.0
 NEXT_RESERVATION_TRANSITION_DELAY_SEC = 0.18
+MANUAL_RESERVATION_WAIT_BASE_SEC = 5.0
+MANUAL_RESERVATION_WAIT_JITTER_SEC = 3.0
+RESERVATION_START_CLICK_REPEAT_WAIT_BASE_SEC = 5.0
+RESERVATION_START_CLICK_REPEAT_WAIT_JITTER_SEC = 2.0
+RESERVATION_START_CLICK_REPEAT_BATCH_WAIT_BASE_SEC = 60.0
+RESERVATION_START_CLICK_REPEAT_BATCH_WAIT_JITTER_SEC = 10.0
+RESERVATION_START_CLICK_REPEAT_COUNT_JITTER = 3
 DATE_CLICK_PREP_DELAY_SEC = 0.01
 DATE_CLICK_BEFORE_CLICK_DELAY_SEC = 0.01
 TIME_WINDOW_OPEN_MAX_RETRIES = 1
@@ -150,6 +169,107 @@ def ensure_admin():
 def settings_path(filename):
     return os.path.join(BASE_DIR, filename)
 
+def log_popup_event(message, *, persist=False):
+    now = datetime.datetime.now()
+    line = f"{now.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]} {message}"
+    print(line)
+    _manual_recent_events.append((time.monotonic(), line))
+    if _manual_recovery_trace is not None:
+        _manual_recovery_trace.append(line)
+        return
+    if not persist:
+        return
+    path = os.path.join(POPUP_LOG_DIR, f"popup_{now:%Y%m%d}.log")
+    try:
+        with _popup_log_lock:
+            os.makedirs(POPUP_LOG_DIR, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as log_file:
+                log_file.write(line + "\n")
+    except OSError as exc:
+        print(f"[POPUP-LOG-ERROR] path={path!r} error={exc!r}", file=sys.stderr)
+        raise
+
+
+def begin_manual_recovery_trace(stage):
+    global _manual_recovery_trace
+    cutoff = time.monotonic() - MANUAL_RECENT_EVENT_MAX_AGE_SEC
+    _manual_recovery_trace = [
+        line for recorded_at, line in _manual_recent_events if recorded_at >= cutoff
+    ]
+    log_popup_event(
+        f"[MANUAL-RECOVERY-TRACE] event=begin stage={stage} "
+        f"failure_limit={MANUAL_STALL_FAILURE_LIMIT}"
+    )
+
+
+def discard_manual_recovery_trace(reason):
+    global _manual_recovery_trace
+    if _manual_recovery_trace is not None:
+        print(f"[MANUAL-RECOVERY-TRACE] event=discard reason={reason}")
+    _manual_recovery_trace = None
+
+
+def persist_manual_recovery_trace():
+    global _manual_recovery_trace
+    if _manual_recovery_trace is None:
+        return
+    now = datetime.datetime.now()
+    _manual_recovery_trace.append(
+        f"{now.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]} "
+        "[MANUAL-RECOVERY-TRACE] event=restart-click-complete result=RECORDED"
+    )
+    path = os.path.join(POPUP_LOG_DIR, f"popup_{now:%Y%m%d}.log")
+    try:
+        with _popup_log_lock:
+            os.makedirs(POPUP_LOG_DIR, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as log_file:
+                log_file.write("\n".join(_manual_recovery_trace) + "\n")
+    except OSError as exc:
+        print(f"[POPUP-LOG-ERROR] path={path!r} error={exc!r}", file=sys.stderr)
+        raise
+    finally:
+        _manual_recovery_trace = None
+        _manual_recent_events.clear()
+
+
+def log_manual_recovery_trace(message):
+    if _manual_recovery_trace is not None:
+        log_popup_event(f"[MANUAL-RECOVERY-TRACE] {message}")
+
+
+def log_manual_diagnostic(message):
+    mode_var = globals().get("f2_mode_var")
+    if mode_var is not None and mode_var.get() == "manual":
+        log_popup_event(f"[MANUAL-DIAG] {message}")
+
+
+def describe_window(hwnd):
+    user32 = ctypes.windll.user32
+    if not hwnd or not user32.IsWindow(hwnd):
+        return f"hwnd={hwnd} valid=False"
+    title = ctypes.create_unicode_buffer(user32.GetWindowTextLengthW(hwnd) + 1)
+    user32.GetWindowTextW(hwnd, title, len(title))
+    class_name = ctypes.create_unicode_buffer(256)
+    if not user32.GetClassNameW(hwnd, class_name, len(class_name)):
+        log_manual_diagnostic(f"window-class-read-failed hwnd={hwnd}")
+    pid = ctypes.c_ulong()
+    if not user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)):
+        log_manual_diagnostic(f"window-process-read-failed hwnd={hwnd}")
+    return f"hwnd={hwnd} title={title.value!r} class={class_name.value!r} pid={pid.value}"
+
+
+def log_manual_window_state(stage, target_hwnd=None):
+    mode_var = globals().get("f2_mode_var")
+    if mode_var is None or mode_var.get() != "manual":
+        return
+    foreground = ctypes.windll.user32.GetForegroundWindow()
+    target = get_browser_hwnd() if target_hwnd is None else target_hwnd
+    log_manual_diagnostic(
+        f"window-stage={stage} target=[{describe_window(target)}] "
+        f"foreground=[{describe_window(foreground)}] matches={target == foreground}"
+    )
+
+
 def log_click_event(x, y, click_type, action=None):
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     action_text = f" action={action}" if action else ""
@@ -167,9 +287,13 @@ def logged_click(*args, double=False, action=None, pause_after=True):
     click_type = "double" if double else "single"
     log_click_event(x, y, click_type, action=action)
 
+    log_manual_window_state(f"click-before coord=({x},{y}) action={action!r}")
     if double:
-        return pyautogui.doubleClick(x, y)
-    return pyautogui.click(x, y, _pause=pause_after)
+        result = pyautogui.doubleClick(x, y)
+    else:
+        result = pyautogui.click(x, y, _pause=pause_after)
+    log_manual_window_state(f"click-after coord=({x},{y}) action={action!r}")
+    return result
 
 
 def logged_date_click(date_text, x, y, reservation_id=None, attempt=None):
@@ -264,6 +388,8 @@ CALENDAR_MONTH_OCR_INTERVAL_SEC = 0.15
 WINDOW_DIAGNOSTIC_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "window_detection_diagnostics"
 )
+WINDOW_DIAGNOSTIC_RETENTION_SEC = 3 * 60 * 60
+WINDOW_DIAGNOSTIC_CLEANUP_INTERVAL_MS = 10 * 60 * 1000
 _last_window_ocr_images = {}
 _last_window_ocr_errors = {}
 last_time_window_ocr = ""
@@ -373,6 +499,17 @@ def track_reservation_activity(function):
         finally:
             _reservation_activity -= 1
     return wrapped
+
+
+def read_repeat_count_base(variable, fallback):
+    try:
+        return max(1, int(variable.get()))
+    except (tk.TclError, TypeError, ValueError):
+        return fallback
+
+
+def choose_repeat_count(base, jitter):
+    return random.randint(max(1, base - jitter), base + jitter)
 
 
 def run_readonly_warmup(label, pixels=True, matching=False):
@@ -587,6 +724,7 @@ def read_calendar_month_by_ocr():
             )
         text = _ocr_recognize_text(image)
     except Exception as exc:
+        log_manual_diagnostic(f"calendar-ocr-error error={exc!r}")
         if not _calendar_ocr_error_logged:
             _calendar_ocr_error_logged = True
             print(f"[OCR] window=calendar_month OCR 사용 불가: {exc!r}")
@@ -604,8 +742,18 @@ def wait_for_calendar_month(target_year, target_month):
     deadline = start + CALENDAR_MONTH_OCR_TIMEOUT_SEC
     detected_month = None
     text = ""
+    check_count = 0
     while not emergency_stop:
+        read_started = time.monotonic()
         detected_month, text = read_calendar_month_by_ocr()
+        check_count += 1
+        log_manual_diagnostic(
+            f"calendar-ocr check={check_count} expected={target_year:04d}-{target_month:02d} "
+            f"detected={detected_month!r} read={text!r} "
+            f"matched={detected_month == (target_year, target_month)} "
+            f"region={CALENDAR_MONTH_OCR_REGION} "
+            f"read_sec={time.monotonic() - read_started:.3f} elapsed_sec={time.monotonic() - start:.3f}"
+        )
         if detected_month == (target_year, target_month):
             elapsed = time.monotonic() - start
             print(
@@ -637,6 +785,7 @@ def wait_for_calendar_month(target_year, target_month):
         f"region={CALENDAR_MONTH_OCR_REGION} elapsed={elapsed:.3f}s"
     )
     print(f"[CALENDAR-MONTH] result=FAIL {detail}")
+    log_manual_diagnostic(f"calendar-result=FAIL checks={check_count} {detail}")
     save_window_detection_diagnostic("calendar_month", detail)
     return False
 
@@ -653,6 +802,41 @@ def check_window_open_with_ocr(window, marker_matched):
         f"source={'ocr' if matched else 'none'} expected={expected!r} "
         f"read={text!r} matched={matched} region={region}"
     )
+
+
+def cleanup_window_diagnostic_screenshots():
+    cutoff = time.time() - WINDOW_DIAGNOSTIC_RETENTION_SEC
+    pattern = re.compile(
+        r"\d{8}_\d{6}_\d{6}_(?:calendar_month|time|court|usage|people|payment)"
+        r"_(?:last_ocr|after_timeout)\.png"
+    )
+    removed = 0
+    try:
+        with os.scandir(WINDOW_DIAGNOSTIC_DIR) as entries:
+            for entry in entries:
+                try:
+                    if not pattern.fullmatch(entry.name) or not entry.is_file(follow_symlinks=False):
+                        continue
+                    if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                        os.remove(entry.path)
+                        removed += 1
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    print(f"[WINDOW-DIAG-CLEANUP] path={entry.path!r} error={exc!r}")
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        print(f"[WINDOW-DIAG-CLEANUP] directory={WINDOW_DIAGNOSTIC_DIR!r} error={exc!r}")
+    if removed:
+        print(f"[WINDOW-DIAG-CLEANUP] removed={removed} retention_hours=3")
+
+
+def window_diagnostic_cleanup_tick():
+    try:
+        cleanup_window_diagnostic_screenshots()
+    finally:
+        root.after(WINDOW_DIAGNOSTIC_CLEANUP_INTERVAL_MS, window_diagnostic_cleanup_tick)
 
 
 def save_window_detection_diagnostic(window, detail):
@@ -915,26 +1099,48 @@ def send_pageup_to_reservation_window(
     action,
     click_page=True,
     focus_click_position=(REFRESH_FOCUS_X, REFRESH_FOCUS_Y),
+    focused_window_only=False,
 ):
-    hwnd = get_browser_hwnd()
-    if not hwnd and click_page:
+    log_manual_recovery_trace(
+        f"pageup=begin action={action} click_page={click_page} "
+        f"focus_click_position={focus_click_position}"
+    )
+    hwnd = (
+        ctypes.windll.user32.GetForegroundWindow()
+        if focused_window_only
+        else get_browser_hwnd()
+    )
+    if not hwnd and click_page and not focused_window_only:
         try:
             hwnd = get_browser_hwnd_by_click()
         except Exception:
             hwnd = None
+    log_manual_recovery_trace(f"pageup=target-resolved target_hwnd={hwnd}")
     if not hwnd:
         print(f"[PAGEUP-FAIL] action={action} reason=reservation-window-not-found")
         return False
 
     if click_page and not focus_reservation_window():
+        log_manual_recovery_trace("pageup=focus-failed")
         print(f"[PAGEUP-FAIL] action={action} reason=focus-failed")
         return False
 
-    ctypes.windll.user32.SetForegroundWindow(hwnd)
+    if not focused_window_only:
+        ctypes.windll.user32.SetForegroundWindow(hwnd)
+    focus_wait_started = time.monotonic()
     if not safe_sleep(0.05):
+        log_manual_recovery_trace(
+            f"pageup=cancelled-during-focus-wait elapsed_sec="
+            f"{time.monotonic() - focus_wait_started:.3f}"
+        )
         return False
 
     initial_foreground_hwnd = ctypes.windll.user32.GetForegroundWindow()
+    log_manual_recovery_trace(
+        f"pageup=foreground-checked target_hwnd={hwnd} "
+        f"foreground_hwnd={initial_foreground_hwnd} "
+        f"matches={initial_foreground_hwnd == hwnd}"
+    )
     if initial_foreground_hwnd != hwnd:
         print(
             f"[PAGEUP-FAIL] action={action} reason=window-not-foreground "
@@ -943,18 +1149,45 @@ def send_pageup_to_reservation_window(
         return False
 
     if click_page:
+        log_manual_recovery_trace(
+            f"pageup=focus-click-begin coord={focus_click_position}"
+        )
         logged_click(
             focus_click_position[0],
             focus_click_position[1],
             action="PageUp 웹페이지 포커스",
         )
+        log_manual_recovery_trace(
+            f"pageup=focus-click-complete coord={focus_click_position}"
+        )
+        pre_pageup_wait_started = time.monotonic()
         if not safe_sleep(REFRESH_PRE_F5_DELAY_SEC):
+            log_manual_recovery_trace(
+                f"pageup=cancelled-during-webpage-focus-wait "
+                f"elapsed_sec={time.monotonic() - pre_pageup_wait_started:.3f}"
+            )
             return False
+        log_manual_recovery_trace(
+            f"pageup=webpage-focused coord={focus_click_position} "
+            f"wait_sec={REFRESH_PRE_F5_DELAY_SEC:.3f} "
+            f"elapsed_sec={time.monotonic() - pre_pageup_wait_started:.3f}"
+        )
     post_focus_hwnd = ctypes.windll.user32.GetForegroundWindow()
+    log_manual_window_state(f"pageup-before-key action={action}", hwnd)
+    if post_focus_hwnd != hwnd:
+        log_manual_diagnostic(
+            f"pageup-focus-mismatch action={action} target_hwnd={hwnd} "
+            f"pre_key_foreground_hwnd={post_focus_hwnd} key_will_be_sent=True"
+        )
 
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     try:
         pyautogui.press("pageup")
+        log_manual_recovery_trace(
+            f"pageup=key-sent timestamp={timestamp} method=pyautogui "
+            f"target_hwnd={hwnd} initial_foreground_hwnd={initial_foreground_hwnd} "
+            f"pre_key_foreground_hwnd={post_focus_hwnd}"
+        )
         print(
             f"[KEY] {timestamp} key=pageup count=1/1 method=pyautogui "
             f"target_hwnd={hwnd} initial_foreground_hwnd={initial_foreground_hwnd} "
@@ -963,10 +1196,17 @@ def send_pageup_to_reservation_window(
     except Exception:
         try:
             keyboard.send("page up")
+            log_manual_recovery_trace(
+                f"pageup=key-sent timestamp={timestamp} method=keyboard.send"
+            )
             print(f"[KEY] {timestamp} key=pageup count=1/1 method=keyboard.send")
         except Exception:
             try:
                 keyboard.press_and_release("page up")
+                log_manual_recovery_trace(
+                    f"pageup=key-sent timestamp={timestamp} "
+                    "method=keyboard.press_and_release"
+                )
                 print(
                     f"[KEY] {timestamp} key=pageup count=1/1 "
                     "method=keyboard.press_and_release"
@@ -977,6 +1217,12 @@ def send_pageup_to_reservation_window(
                 )
                 return False
 
+    post_key_foreground_hwnd = ctypes.windll.user32.GetForegroundWindow()
+    log_manual_window_state(f"pageup-after-key action={action}", hwnd)
+    log_manual_recovery_trace(
+        f"pageup=complete target_hwnd={hwnd} "
+        f"post_key_foreground_hwnd={post_key_foreground_hwnd}"
+    )
     print(
         f"[PAGEUP] {datetime.datetime.now():%Y-%m-%d %H:%M:%S} "
         f"action={action} target_hwnd={hwnd} "
@@ -1592,6 +1838,11 @@ calendar_bounds = {
     "5week": {"lt": (55, 225), "rb": (915, 775)},
     "6week": {"lt": (55, 113), "rb": (915, 775)},
 }
+CALENDAR_5WEEK_COLUMN_X = (95, 229, 363, 498, 632, 766, 900)
+CALENDAR_5WEEK_FIRST_ROW_Y = 285
+CALENDAR_5WEEK_ROW_STEP_Y = 120
+MANUAL_DATE_HOVER_RESET_POSITION = (900, 990)
+MANUAL_DATE_HOVER_RESET_WAIT_SEC = 0.1
 
 def get_date_position(year, month, day):
     mode = calendar_mode_var.get()
@@ -1608,6 +1859,11 @@ def get_date_position(year, month, day):
     weekday = datetime.date(year, month, day).weekday()
     col = (weekday + 1) % 7
     row = (day + first_col - 1) // 7
+    if mode == "5week":
+        return (
+            CALENDAR_5WEEK_COLUMN_X[col],
+            CALENDAR_5WEEK_FIRST_ROW_Y + row * CALENDAR_5WEEK_ROW_STEP_Y,
+        )
     click_x = lt_x + col * cell_w + cell_w / 2
     click_y = lt_y + row * cell_h + cell_h / 2
     return int(click_x), int(click_y)
@@ -2950,7 +3206,7 @@ def confirm_time_slot_before_click(x, y):
 # 예약 실행
 # ============================
 @track_reservation_activity
-def run_reservation(res, time_window_confirmed=False):
+def run_reservation(res, time_window_confirmed=False, monitor_manual_stall=False):
     global emergency_stop
     status.set(f"{res['id']}번 예약 실행 중...")
 
@@ -2976,8 +3232,19 @@ def run_reservation(res, time_window_confirmed=False):
         return "NEXT_RESERVATION"
 
     state = STATE_TIME
+    manual_stage = None
+    manual_stage_visits = 0
 
     while state != STATE_DONE and not emergency_stop:
+        if monitor_manual_stall and f2_mode_var.get() == "manual":
+            manual_stage_visits = manual_stage_visits + 1 if state == manual_stage else 1
+            manual_stage = state
+            if manual_stage_visits > MANUAL_STALL_FAILURE_LIMIT:
+                log_popup_event(
+                    f"[MANUAL-STALL] reservation={res['id']} stage={state} "
+                    f"failures={MANUAL_STALL_FAILURE_LIMIT} next=pageup-restart"
+                )
+                return "MANUAL_STALLED"
 
         # ============================
         # 이미 예약됨 팝업 감지
@@ -3525,15 +3792,15 @@ def wait_for_auto_start_response():
             return "STOP"
 
 
-def detect_auto_start_not_period_color():
-    """관내우선예약 기간 아님 색상(검정 또는 파랑)과 정확히 일치하는지 확인한다."""
+def detect_auto_start_not_period_color(colors=AUTO_START_NOT_PERIOD_COLORS):
+    """지정한 재시도 색상과 정확히 일치하는지 확인한다."""
     color = fast_pixel(
         AUTO_START_NOT_PERIOD_CHECK_X,
         AUTO_START_NOT_PERIOD_CHECK_Y,
     )
-    if color in AUTO_START_NOT_PERIOD_COLORS:
+    if color in colors:
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        print(
+        log_popup_event(
             f"[AUTO-START-RETRY-COLOR] {timestamp} "
             f"coord=({AUTO_START_NOT_PERIOD_CHECK_X},{AUTO_START_NOT_PERIOD_CHECK_Y}) "
             f"RGB={color} result=MATCH"
@@ -3576,10 +3843,71 @@ def get_first_reservation_target_month():
     return date_value.year, date_value.month
 
 
+def recover_manual_blue_popup():
+    begin_manual_recovery_trace("blue-popup")
+    status.set("파란색 팝업 감지 → 현재 예약 중단 후 목록 처음부터 재시작 준비")
+    popup_position = (AUTO_START_NOT_PERIOD_CHECK_X, AUTO_START_NOT_PERIOD_CHECK_Y)
+
+    def wait_after(stage):
+        started = time.monotonic()
+        log_manual_recovery_trace(f"wait=begin stage={stage} configured_sec=1.000")
+        completed = safe_sleep(1.0)
+        log_manual_recovery_trace(
+            f"wait={'complete' if completed else 'cancelled'} stage={stage} "
+            f"elapsed_sec={time.monotonic() - started:.3f}"
+        )
+        if completed:
+            return True
+        log_popup_event(f"[MANUAL-POPUP] type=blue result=STOP stage={stage}")
+        discard_manual_recovery_trace(stage)
+        status.set("⚠ ESC로 취소됨")
+        return False
+
+    if not wait_after("current-reservation-stopped"):
+        return "STOP"
+    logged_click(*popup_position)
+    if not wait_after("first-popup-click"):
+        return "STOP"
+    popup_rgb = fast_pixel(*popup_position)
+    still_detected = popup_rgb == AUTO_START_RETRY_BLUE_COLOR
+    log_manual_recovery_trace(
+        f"popup-redetect coord={popup_position} rgb={popup_rgb} "
+        f"target={AUTO_START_RETRY_BLUE_COLOR} matched={still_detected}"
+    )
+    if not wait_after("popup-redetect"):
+        return "STOP"
+    if still_detected:
+        logged_click(*popup_position)
+        if not wait_after("second-popup-click"):
+            return "STOP"
+    else:
+        log_manual_recovery_trace("popup-click-2=skipped reason=popup-not-detected")
+
+    for attempt in (1, 2):
+        logged_click(900, 990, action="파란색 팝업 복구 PageUp 포커스")
+        if not wait_after(f"focus-click-{attempt}"):
+            return "STOP"
+        action = f"manual-blue-retry-{attempt}"
+        if not send_pageup_to_reservation_window(action, click_page=False):
+            log_popup_event(f"[MANUAL-POPUP] type=blue result=STOP stage=pageup-{attempt}")
+            discard_manual_recovery_trace(f"pageup-{attempt}-failed-or-cancelled")
+            status.set(f"❌ 파란색 팝업 복구 PageUp {attempt}회차 실패 또는 취소")
+            return "STOP"
+        if not wait_after(f"pageup-{attempt}"):
+            return "STOP"
+
+    log_popup_event(
+        "[MANUAL-POPUP] type=blue result=READY pageup_count=2 next=restart-from-first"
+    )
+    return "RESTART_ALL"
+
+
 def clear_manual_start_popup():
-    """수동 시작 팝업 처리 결과를 READY/CLEARED/STOP으로 반환한다."""
+    """수동 팝업 처리 결과를 READY/CLEARED/RESTART_ALL/STOP으로 반환한다."""
     if not safe_sleep(0):
         return "STOP"
+    if detect_auto_start_not_period_color((AUTO_START_RETRY_BLUE_COLOR,)):
+        return recover_manual_blue_popup()
     popup = None
     for name, position, color in (
         ("error", MANUAL_ERROR_POPUP_POSITION, MANUAL_ERROR_POPUP_COLOR),
@@ -3593,7 +3921,7 @@ def clear_manual_start_popup():
         )
         matched = rgb in active_colors
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        print(
+        log_popup_event(
             f"[MANUAL-POPUP-CHECK] {timestamp} type={name} "
             f"coord=({position[0]},{position[1]}) RGB={rgb} "
             f"target={color} active_colors={active_colors} matched={matched}"
@@ -3605,10 +3933,78 @@ def clear_manual_start_popup():
         return "READY"
 
     name, position, color, active_colors = popup
+    status.set(f"수동 시작 팝업 감지 ({name}) → 복구 절차 진행")
+    log_popup_event(f"[MANUAL-POPUP] 감지 type={name} coord={position} RGB={color}")
+    if name == "devtools":
+        begin_manual_recovery_trace("devtools-popup")
+        log_popup_event(
+            "[MANUAL-DEVTOOLS-RECOVERY] event=popup-detected "
+            f"wait_sec={MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}"
+        )
+        if not safe_sleep(MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC):
+            discard_manual_recovery_trace("after-detection-wait-cancelled")
+            return "STOP"
+        log_manual_recovery_trace(
+            "event=current-reservation-work-stopped "
+            f"wait_sec={MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}"
+        )
+        if not safe_sleep(MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC):
+            discard_manual_recovery_trace("after-stop-wait-cancelled")
+            return "STOP"
+        log_manual_recovery_trace(
+            f"popup-click-1=begin coord={position}"
+        )
+        logged_click(*position)
+        if not safe_sleep(MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC):
+            discard_manual_recovery_trace("after-first-popup-click-cancelled")
+            return "STOP"
+        pyautogui.moveTo(*position)
+        popup_rgb = fast_pixel(*position)
+        popup_still_detected = popup_rgb in active_colors
+        log_manual_recovery_trace(
+            f"popup-redetect coord={position} "
+            f"rgb={popup_rgb} matched={popup_still_detected}"
+        )
+        if not safe_sleep(MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC):
+            discard_manual_recovery_trace("after-popup-redetection-wait-cancelled")
+            return "STOP"
+        if popup_still_detected:
+            log_manual_recovery_trace(
+                f"popup-click-2=begin coord={position}"
+            )
+            logged_click(*position)
+            if not safe_sleep(MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC):
+                discard_manual_recovery_trace("after-second-popup-click-cancelled")
+                return "STOP"
+        else:
+            log_manual_recovery_trace("popup-click-2=skipped reason=popup-not-detected")
+
+        log_manual_recovery_trace("focus-click=begin coord=(900, 990)")
+        logged_click(900, 990, action="개발자도구 복구 PageUp 포커스")
+        if not safe_sleep(MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC):
+            discard_manual_recovery_trace("after-focus-click-cancelled")
+            return "STOP"
+        if not send_pageup_to_reservation_window(
+            "manual-devtools-recovery",
+            click_page=False,
+            focused_window_only=True,
+        ):
+            status.set("❌ 개발자도구 복구 PageUp 실패 - 수동 예약 중단")
+            log_popup_event("[MANUAL-DEVTOOLS-RECOVERY] result=STOP stage=pageup")
+            discard_manual_recovery_trace("pageup-failed-or-cancelled")
+            return "STOP"
+        if not safe_sleep(MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC):
+            discard_manual_recovery_trace("after-pageup-wait-cancelled")
+            return "STOP"
+        log_popup_event(
+            "[MANUAL-DEVTOOLS-RECOVERY] result=READY pageup_count=1 "
+            "next=restart-from-first"
+        )
+        return "RESTART_ALL"
+
     status.set(f"수동 시작 팝업 감지 ({name}) → 0.1초 간격 2회 클릭")
-    print(f"[MANUAL-POPUP] 감지 type={name} coord={position} RGB={color}")
     if name == "error":
-        print("[MANUAL-POPUP] 오류창 감지 후 0.1초 대기 → 첫 클릭")
+        log_popup_event("[MANUAL-POPUP] 오류창 감지 후 0.1초 대기 → 첫 클릭")
         if not safe_sleep(MANUAL_POPUP_RECLICK_DELAY_SEC):
             return "STOP"
     if not safe_sleep(0):
@@ -3630,18 +4026,25 @@ def clear_manual_start_popup():
         else:
             stable_hits += 1
             if stable_hits >= WINDOW_CLOSE_STABLE_HITS:
-                if name == "devtools":
-                    if not send_pageup_to_reservation_window("manual-devtools-close"):
-                        return "STOP"
-                    if not safe_sleep(MANUAL_DEV_POPUP_PAGE_UP_DELAY_SEC):
-                        return "STOP"
-                print(f"[MANUAL-POPUP] 닫힘 확인 type={name} → 시작 전 검사부터 재시작")
+                if not send_pageup_to_reservation_window(
+                    f"manual-{name}-close", click_page=False
+                ):
+                    log_popup_event(f"[MANUAL-POPUP] type={name} result=STOP stage=pageup")
+                    status.set("❌ PageUp 전송 실패 또는 취소 - 수동 시작 중단")
+                    return "STOP"
+                if not safe_sleep(MANUAL_START_RETRY_AFTER_PAGE_UP_DELAY_SEC):
+                    return "STOP"
+                log_popup_event(
+                    f"[MANUAL-POPUP] 닫힘 확인 type={name} coord={position} "
+                    "pageup=True → 시작 전 검사부터 재시작",
+                    persist=True,
+                )
                 return "CLEARED"
         if not safe_sleep(WINDOW_DETECT_POLL_INTERVAL_SEC):
             return "STOP"
 
     status.set(f"❌ 팝업 닫힘 미확인 ({name}) - 수동 시작 중단")
-    print(
+    log_popup_event(
         f"[MANUAL-POPUP] 닫힘 확인 실패 type={name} "
         "- 다음 클릭/PageUp 없이 수동 시작 중단"
     )
@@ -3649,7 +4052,7 @@ def clear_manual_start_popup():
 
 
 def click_manual_date_with_retry(date_text, reservation_id, date_position=None):
-    """Retry the date click only when the time window does not open."""
+    """Check popups and white date pixels; return SKIP_DATE for unavailable dates."""
     if date_position is None:
         try:
             year, month, day = map(int, str(date_text).split("-"))
@@ -3659,6 +4062,34 @@ def click_manual_date_with_retry(date_text, reservation_id, date_position=None):
         date_position = get_date_position(year, month, day)
 
     dx, dy = date_position
+    def date_is_available(attempt):
+        pyautogui.moveTo(*MANUAL_DATE_HOVER_RESET_POSITION)
+        if not safe_sleep(MANUAL_DATE_HOVER_RESET_WAIT_SEC):
+            status.set("⚠ ESC로 취소됨")
+            return None
+        rgb = fast_pixel(dx, dy)
+        matched = rgb == (255, 255, 255)
+        log_manual_diagnostic(
+            f"date-color reservation={reservation_id} date={date_text} "
+            f"attempt={attempt} coord=({dx},{dy}) rgb={rgb} "
+            f"pointer={MANUAL_DATE_HOVER_RESET_POSITION} detection=pixel-only "
+            f"target=(255,255,255) matched={matched} "
+            f"next={'click-date' if matched else 'next-reservation'}"
+        )
+        if not matched:
+            status.set(f"{reservation_id}번 날짜 흰색 미감지 RGB={rgb} → 다음 예약")
+        return matched
+
+    popup_result = clear_manual_start_popup()
+    if popup_result != "READY":
+        return popup_result if popup_result == "RESTART_ALL" else (
+            "RESTART" if popup_result == "CLEARED" else None
+        )
+    available = date_is_available(1)
+    if available is None:
+        return None
+    if not available:
+        return "SKIP_DATE"
     logged_date_click(str(date_text), dx, dy, reservation_id, attempt=1)
     if not safe_sleep(0.5):
         status.set("⚠ ESC로 취소됨")
@@ -3677,8 +4108,60 @@ def click_manual_date_with_retry(date_text, reservation_id, date_position=None):
         f"[MANUAL-DATE-RETRY] 시간창 미오픈 → 날짜 재클릭 "
         f"reservation={reservation_id} coord=({dx},{dy})"
     )
+    popup_result = clear_manual_start_popup()
+    if popup_result != "READY":
+        return popup_result if popup_result == "RESTART_ALL" else (
+            "RESTART" if popup_result == "CLEARED" else None
+        )
+    available = date_is_available(2)
+    if available is None:
+        return None
+    if not available:
+        return "SKIP_DATE"
     logged_date_click(str(date_text), dx, dy, reservation_id, attempt=2)
     return False
+
+
+def wait_for_manual_start_response():
+    """수동 시작 후 파란색을 우선 검사하며 팝업과 로딩을 확인한다."""
+    popup_check_at = time.monotonic() + AUTO_START_AFTER_FIRST_CLICK_DELAY_SEC
+    loading_deadline = time.monotonic() + AUTO_START_LOADING_TIMEOUT_SEC
+    popup_checked = False
+    while True:
+        if emergency_stop:
+            return "STOP"
+        if detect_auto_start_not_period_color((AUTO_START_RETRY_BLUE_COLOR,)):
+            return "RETRY"
+        loading_color = fast_pixel(AUTO_START_LOADING_CHECK_X, AUTO_START_LOADING_CHECK_Y)
+        if not popup_checked and time.monotonic() >= popup_check_at:
+            popup_result = clear_manual_start_popup()
+            if popup_result != "READY":
+                return popup_result
+            popup_checked = True
+            continue
+        if popup_checked and not color_close(
+            *loading_color,
+            target=AUTO_START_LOADING_COLOR,
+            tol=AUTO_START_LOADING_COLOR_TOL,
+        ):
+            break
+        if time.monotonic() >= loading_deadline:
+            log_popup_event("[MANUAL-START] stage=loading result=TIMEOUT")
+            return "TIMEOUT"
+        if not safe_sleep(AUTO_START_LOADING_POLL_SEC):
+            return "STOP"
+
+    ready_at = time.monotonic() + AUTO_START_AFTER_FIRST_CLICK_DELAY_SEC
+    while True:
+        if emergency_stop:
+            return "STOP"
+        if detect_auto_start_not_period_color((AUTO_START_RETRY_BLUE_COLOR,)):
+            return "RETRY"
+        remaining = ready_at - time.monotonic()
+        if remaining <= 0:
+            return "READY"
+        if not safe_sleep(min(AUTO_START_LOADING_POLL_SEC, remaining)):
+            return "STOP"
 
 
 def run_manual_start_flow(items=None):
@@ -3703,52 +4186,82 @@ def run_manual_start_flow(items=None):
         status.set("❌ 예약 날짜 좌표를 찾지 못해 수동 시작을 중단합니다")
         return None
 
+    failed_stage = None
+    failure_count = 0
+    start_attempt = 0
     while True:
         if emergency_stop:
             status.set("⚠ ESC로 취소됨")
             return None
 
+        start_attempt += 1
+        log_manual_diagnostic(
+            f"start-attempt={start_attempt} first_id={first_values[0]} "
+            f"date={first_values[1]} expected={y:04d}-{m:02d} "
+            f"previous_failed_stage={failed_stage} failures={failure_count}"
+        )
         popup_result = clear_manual_start_popup()
+        log_manual_diagnostic(f"start-attempt={start_attempt} popup-result={popup_result}")
         if popup_result == "STOP":
             if emergency_stop:
                 status.set("⚠ ESC로 취소됨")
             return None
+        if popup_result == "RESTART_ALL":
+            reset_manual_reservation_completion()
+            return "RESTART_ALL"
         if popup_result == "CLEARED":
             continue
 
         print("[MANUAL-START] 시작 전 팝업 미감지 → (235,325) 클릭 후 정상 진행")
         status.set("수동 시작흐름 실행 중...")
-        logged_click(AUTO_START_FIRST_CLICK_X, AUTO_START_FIRST_CLICK_Y)
-        if not safe_sleep(AUTO_START_AFTER_FIRST_CLICK_DELAY_SEC):
-            status.set("⚠ ESC로 취소됨")
-            return None
-
-        popup_result = clear_manual_start_popup()
-        if popup_result == "STOP":
+        log_manual_recovery_trace(
+            f"restart-click=begin coord=({AUTO_START_FIRST_CLICK_X},"
+            f"{AUTO_START_FIRST_CLICK_Y}) next_id={first_values[0]}"
+        )
+        try:
+            logged_click(
+                AUTO_START_FIRST_CLICK_X,
+                AUTO_START_FIRST_CLICK_Y,
+                pause_after=False,
+            )
+        except Exception:
+            discard_manual_recovery_trace("restart-click-error")
+            raise
+        if _manual_recovery_trace is not None:
+            log_manual_recovery_trace(
+                f"restart-click=sent coord=({AUTO_START_FIRST_CLICK_X},"
+                f"{AUTO_START_FIRST_CLICK_Y}) next_id={first_values[0]}"
+            )
+            persist_manual_recovery_trace()
+        response_started = time.monotonic()
+        response = wait_for_manual_start_response()
+        log_manual_diagnostic(
+            f"start-attempt={start_attempt} loading-response={response} "
+            f"elapsed_sec={time.monotonic() - response_started:.3f}"
+        )
+        if response == "STOP":
             if emergency_stop:
                 status.set("⚠ ESC로 취소됨")
             return None
-        if popup_result == "CLEARED":
-            continue
-
-        while True:
-            loading_color = fast_pixel(
-                AUTO_START_LOADING_CHECK_X,
-                AUTO_START_LOADING_CHECK_Y,
-            )
-            if not color_close(
-                *loading_color,
-                target=AUTO_START_LOADING_COLOR,
-                tol=AUTO_START_LOADING_COLOR_TOL,
-            ):
-                break
-            if not safe_sleep(AUTO_START_LOADING_POLL_SEC):
-                status.set("⚠ ESC로 취소됨")
+        if response == "RETRY":
+            response = recover_manual_blue_popup()
+            if response == "STOP":
                 return None
-
-        if not safe_sleep(AUTO_START_AFTER_FIRST_CLICK_DELAY_SEC):
-            status.set("⚠ ESC로 취소됨")
-            return None
+        if response == "RESTART_ALL":
+            reset_manual_reservation_completion()
+            return "RESTART_ALL"
+        if response == "CLEARED":
+            continue
+        if response == "TIMEOUT":
+            failure_count = failure_count + 1 if failed_stage == "loading" else 1
+            failed_stage = "loading"
+            log_popup_event(
+                f"[MANUAL-STALL-CHECK] stage=loading failures={failure_count}/"
+                f"{MANUAL_STALL_FAILURE_LIMIT}"
+            )
+            if failure_count >= MANUAL_STALL_FAILURE_LIMIT:
+                return "RESTART" if recover_manual_stall("loading") else None
+            continue
 
         logged_click(AUTO_START_NEXT_MONTH_CLICK_X, AUTO_START_NEXT_MONTH_CLICK_Y)
         if not safe_sleep(AUTO_START_AFTER_NEXT_CLICK_DELAY_SEC):
@@ -3767,6 +4280,14 @@ def run_manual_start_flow(items=None):
                 f"[MANUAL-START] calendar-month result=FAIL "
                 f"expected={y:04d}-{m:02d} next=restart-from-update"
             )
+            failure_count = failure_count + 1 if failed_stage == "calendar-month" else 1
+            failed_stage = "calendar-month"
+            log_popup_event(
+                f"[MANUAL-STALL-CHECK] stage=calendar-month failures={failure_count}/"
+                f"{MANUAL_STALL_FAILURE_LIMIT} expected={y:04d}-{m:02d}"
+            )
+            if failure_count >= MANUAL_STALL_FAILURE_LIMIT:
+                return "RESTART" if recover_manual_stall("calendar-month") else None
             continue
 
         pyautogui.press("pagedown")
@@ -3779,12 +4300,168 @@ def run_manual_start_flow(items=None):
         )
         if time_window_confirmed is None:
             return None
+        if time_window_confirmed == "RESTART_ALL":
+            reset_manual_reservation_completion()
+            return "RESTART_ALL"
+        if time_window_confirmed == "RESTART":
+            return "RESTART"
         return True, time_window_confirmed
 
 
+def reset_manual_reservation_completion():
+    """Clear only completion tags, retaining reservation rows and their order."""
+    items = get_tree_items_sorted_by_id()
+    reset_ids = []
+    for item in items:
+        tags = tuple(tag for tag in tree.item(item, "tags") if tag != "done")
+        if tags != tuple(tree.item(item, "tags")):
+            values = tree.item(item, "values")
+            reset_ids.append(values[0] if values else item)
+            tree.item(item, tags=tags)
+    return items, reset_ids
+
+
+def recover_manual_stall(stage):
+    if not safe_sleep(0):
+        return False
+    begin_manual_recovery_trace(stage)
+    items, reset_ids = reset_manual_reservation_completion()
+    reset_count = len(reset_ids)
+    first_id = (
+        tree.item(items[0], "values")[0]
+        if items and tree.item(items[0], "values")
+        else None
+    )
+    log_manual_recovery_trace(
+        f"completion-reset count={reset_count} ids={reset_ids} "
+        f"reservation_count={len(items)} restart_first_id={first_id}"
+    )
+    status.set(f"진행 정체 감지 ({stage}) → 완료 표시 초기화 후 PageUp, 1번부터 재시작")
+    log_popup_event(
+        f"[MANUAL-STALL] stage={stage} failures={MANUAL_STALL_FAILURE_LIMIT} "
+        f"action=reset-all-done-tags count={reset_count} pageup-restart"
+    )
+    before_pageup_started = time.monotonic()
+    log_manual_recovery_trace(
+        f"wait-before-pageup=begin configured_sec="
+        f"{MANUAL_STALL_BEFORE_PAGE_UP_DELAY_SEC:.3f}"
+    )
+    if not safe_sleep(MANUAL_STALL_BEFORE_PAGE_UP_DELAY_SEC):
+        log_manual_recovery_trace(
+            f"wait-before-pageup=cancelled elapsed_sec="
+            f"{time.monotonic() - before_pageup_started:.3f}"
+        )
+        log_popup_event(f"[MANUAL-STALL] stage={stage} result=STOP reason=before-pageup-cancelled")
+        discard_manual_recovery_trace("before-pageup-cancelled")
+        return False
+    log_manual_recovery_trace(
+        f"wait-before-pageup=complete configured_sec="
+        f"{MANUAL_STALL_BEFORE_PAGE_UP_DELAY_SEC:.3f} "
+        f"elapsed_sec={time.monotonic() - before_pageup_started:.3f}"
+    )
+    if not send_pageup_to_reservation_window(
+        "manual-stall-recovery", focus_click_position=(900, 990)
+    ):
+        status.set("❌ 정체 복구 PageUp 실패 또는 취소 - 수동 예약 중단")
+        log_popup_event(f"[MANUAL-STALL] stage={stage} result=STOP reason=pageup")
+        discard_manual_recovery_trace("pageup-failed-or-cancelled")
+        return False
+    after_pageup_started = time.monotonic()
+    log_manual_recovery_trace(
+        f"wait-after-pageup-1=begin configured_sec="
+        f"{MANUAL_START_RETRY_AFTER_PAGE_UP_DELAY_SEC:.3f}"
+    )
+    if not safe_sleep(MANUAL_START_RETRY_AFTER_PAGE_UP_DELAY_SEC):
+        log_manual_recovery_trace(
+            f"wait-after-pageup-1=cancelled elapsed_sec="
+            f"{time.monotonic() - after_pageup_started:.3f}"
+        )
+        log_popup_event(f"[MANUAL-STALL] stage={stage} result=STOP reason=cancelled")
+        discard_manual_recovery_trace("after-first-pageup-cancelled")
+        return False
+    log_manual_recovery_trace(
+        f"wait-after-pageup-1=complete configured_sec="
+        f"{MANUAL_START_RETRY_AFTER_PAGE_UP_DELAY_SEC:.3f} "
+        f"elapsed_sec={time.monotonic() - after_pageup_started:.3f}"
+    )
+    if not send_pageup_to_reservation_window(
+        "manual-stall-recovery-second", focus_click_position=(900, 990)
+    ):
+        status.set("❌ 정체 복구 두 번째 PageUp 실패 또는 취소 - 수동 예약 중단")
+        log_popup_event(f"[MANUAL-STALL] stage={stage} result=STOP reason=second-pageup")
+        discard_manual_recovery_trace("second-pageup-failed-or-cancelled")
+        return False
+    after_second_pageup_started = time.monotonic()
+    log_manual_recovery_trace(
+        f"wait-after-pageup-2=begin configured_sec="
+        f"{MANUAL_START_RETRY_AFTER_PAGE_UP_DELAY_SEC:.3f}"
+    )
+    if not safe_sleep(MANUAL_START_RETRY_AFTER_PAGE_UP_DELAY_SEC):
+        log_manual_recovery_trace(
+            f"wait-after-pageup-2=cancelled elapsed_sec="
+            f"{time.monotonic() - after_second_pageup_started:.3f}"
+        )
+        log_popup_event(f"[MANUAL-STALL] stage={stage} result=STOP reason=second-pageup-wait-cancelled")
+        discard_manual_recovery_trace("after-second-pageup-cancelled")
+        return False
+    log_manual_recovery_trace(
+        f"wait-after-pageup-2=complete configured_sec="
+        f"{MANUAL_START_RETRY_AFTER_PAGE_UP_DELAY_SEC:.3f} "
+        f"elapsed_sec={time.monotonic() - after_second_pageup_started:.3f}"
+    )
+    log_popup_event(
+        f"[MANUAL-STALL] stage={stage} failures={MANUAL_STALL_FAILURE_LIMIT} "
+        f"result=READY reset_done={reset_count} pageup_count=2 "
+        f"next=restart-from-first id={first_id}"
+    )
+    return True
+
+
+def run_manual_start_with_restart(items):
+    """Restart from the first pending item after a pre-date popup recovery."""
+    while True:
+        result = run_manual_start_flow(items)
+        if result == "RESTART_ALL":
+            items = get_tree_items_sorted_by_id()
+            if not items:
+                status.set("예약리스트가 비어 있어 재시작할 수 없습니다")
+                discard_manual_recovery_trace("no-reservations-to-restart")
+                return items, None
+            log_popup_event(
+                f"[MANUAL-POPUP-RESTART-ALL] next_id="
+                f"{tree.item(items[0])['values'][0]} skip_done=False"
+            )
+            continue
+        if result != "RESTART":
+            discard_manual_recovery_trace("restart-flow-ended-before-click")
+            return items, result
+        items = [
+            item for item in get_tree_items_sorted_by_id()
+            if "done" not in tree.item(item)["tags"]
+        ]
+        if not items:
+            status.set("모든 예약 완료 - 수동 시작 중단")
+            discard_manual_recovery_trace("no-reservations-to-restart")
+            return items, None
+        log_popup_event(
+            f"[MANUAL-DATE-RESTART] next_id={tree.item(items[0])['values'][0]} "
+            "skip_done=True"
+        )
+
+
 @track_reservation_activity
-def start_on_enter(event=None, from_auto=False, from_f2=False, pending_only=False):
+def start_on_enter(
+    event=None,
+    from_auto=False,
+    from_f2=False,
+    pending_only=False,
+    click_repeat_round=1,
+    click_repeat_count=None,
+    click_repeat_base=None,
+    list_repeat_base=None,
+):
     global emergency_stop, auto_repeat_armed, next_auto_run_at, refresh_repeat_enabled, sync_done_for_target, refresh_stop_guard_enabled, pause_requested
+    repeat_from_auto = from_auto
     if from_auto and not from_f2 and (pause_requested or emergency_stop):
         return
     emergency_stop = False
@@ -3821,6 +4498,36 @@ def start_on_enter(event=None, from_auto=False, from_f2=False, pending_only=Fals
         status.set("⏳ F2 자동 모드 — 목표시간 설정까지 대기합니다")
         return
 
+    if list_repeat_base is None:
+        list_repeat_base = read_repeat_count_base(list_repeat_count_var, 10)
+
+    if f2_mode_var.get() == "auto":
+        click_repeat_base = None
+        click_repeat_count = 1
+        print(
+            "[RESERVATION-START-CLICK-REPEAT-COUNT] "
+            "disabled mode=auto reason=list-repeat-only"
+        )
+    elif click_repeat_count is None:
+        click_repeat_base = read_repeat_count_base(
+            reservation_click_repeat_count_var, 10
+        )
+        click_repeat_count = choose_repeat_count(
+            click_repeat_base, RESERVATION_START_CLICK_REPEAT_COUNT_JITTER
+        )
+        print(
+            "[RESERVATION-START-CLICK-REPEAT-COUNT] "
+            f"base={click_repeat_base} selected={click_repeat_count} "
+            f"range={max(1, click_repeat_base - RESERVATION_START_CLICK_REPEAT_COUNT_JITTER)}-"
+            f"{click_repeat_base + RESERVATION_START_CLICK_REPEAT_COUNT_JITTER}"
+        )
+    else:
+        click_repeat_count = max(1, int(click_repeat_count))
+        if click_repeat_base is None:
+            click_repeat_base = read_repeat_count_base(
+                reservation_click_repeat_count_var, 10
+            )
+
     # ============================
     # 자동 실행(from_auto) 루틴
     # ============================
@@ -3834,7 +4541,11 @@ def start_on_enter(event=None, from_auto=False, from_f2=False, pending_only=Fals
             status.set("예약반복대기 중 - 모든 예약 완료")
             return
     if f2_mode_var.get() == "manual":
-        manual_start_result = run_manual_start_flow(items)
+        log_popup_event(
+            f"[RESERVATION-START-CLICK-ROUND] "
+            f"round={click_repeat_round}/{click_repeat_count} mode=manual"
+        )
+        items, manual_start_result = run_manual_start_with_restart(items)
         if manual_start_result is None:
             return
         manual_start_date_clicked, manual_start_time_window_confirmed = (
@@ -3866,7 +4577,15 @@ def start_on_enter(event=None, from_auto=False, from_f2=False, pending_only=Fals
                 return
 
             attempt += 1
-            status.set(f"자동 시작흐름 실행 중... ({attempt})")
+            status.set(
+                f"관내예약 클릭 회차 {click_repeat_round}/{click_repeat_count} "
+                f"시작흐름 실행 중... ({attempt})"
+            )
+            log_popup_event(
+                f"[RESERVATION-START-CLICK-ROUND] "
+                f"round={click_repeat_round}/{click_repeat_count} "
+                f"mode=auto attempt={attempt}"
+            )
 
             logged_click(
                 AUTO_START_FIRST_CLICK_X,
@@ -4022,10 +4741,14 @@ def start_on_enter(event=None, from_auto=False, from_f2=False, pending_only=Fals
     # ============================
     # 예약 실행 루프
     # ============================
-    try:
-        repeat_count = max(1, int(list_repeat_count_var.get()))
-    except Exception:
-        repeat_count = 1
+    repeat_count = list_repeat_base
+    print(
+        "[RESERVATION-LIST-REPEAT-COUNT] "
+        f"count={repeat_count} source=ui-start-value"
+    )
+    status.set(
+        f"예약목록 반복 횟수: {repeat_count}회"
+    )
 
     list_finished = run_reservation_items(
         items,
@@ -4042,6 +4765,69 @@ def start_on_enter(event=None, from_auto=False, from_f2=False, pending_only=Fals
             return
     if not list_finished:
         return
+
+    if (
+        f2_mode_var.get() != "auto"
+        and click_repeat_round < click_repeat_count
+        and not emergency_stop
+    ):
+        click_wait_seconds = random.uniform(
+            RESERVATION_START_CLICK_REPEAT_WAIT_BASE_SEC
+            - RESERVATION_START_CLICK_REPEAT_WAIT_JITTER_SEC,
+            RESERVATION_START_CLICK_REPEAT_WAIT_BASE_SEC
+            + RESERVATION_START_CLICK_REPEAT_WAIT_JITTER_SEC,
+        )
+        status.set(
+            f"다음 관내예약 클릭 전 대기 중... ({click_wait_seconds:.2f}초)"
+        )
+        print(
+            "[RESERVATION-START-CLICK-REPEAT-WAIT] "
+            f"round={click_repeat_round}/{click_repeat_count} "
+            f"wait_sec={click_wait_seconds:.2f} "
+            f"range_sec="
+            f"{RESERVATION_START_CLICK_REPEAT_WAIT_BASE_SEC - RESERVATION_START_CLICK_REPEAT_WAIT_JITTER_SEC:.1f}-"
+            f"{RESERVATION_START_CLICK_REPEAT_WAIT_BASE_SEC + RESERVATION_START_CLICK_REPEAT_WAIT_JITTER_SEC:.1f}"
+        )
+        if not safe_sleep(click_wait_seconds):
+            status.set("⚠ ESC로 취소됨")
+            return
+        start_on_enter(
+            from_auto=repeat_from_auto,
+            from_f2=True,
+            pending_only=False,
+            click_repeat_round=click_repeat_round + 1,
+            click_repeat_count=click_repeat_count,
+            click_repeat_base=click_repeat_base,
+            list_repeat_base=list_repeat_base,
+        )
+        return
+
+    if (
+        f2_mode_var.get() == "manual"
+        and click_repeat_round >= click_repeat_count
+        and not emergency_stop
+    ):
+        batch_wait_seconds = random.uniform(
+            RESERVATION_START_CLICK_REPEAT_BATCH_WAIT_BASE_SEC
+            - RESERVATION_START_CLICK_REPEAT_BATCH_WAIT_JITTER_SEC,
+            RESERVATION_START_CLICK_REPEAT_BATCH_WAIT_BASE_SEC
+            + RESERVATION_START_CLICK_REPEAT_BATCH_WAIT_JITTER_SEC,
+        )
+        status.set(
+            "관내예약 클릭 반복 전체 완료 - 다음 단계 전 "
+            f"{batch_wait_seconds:.2f}초 대기 중..."
+        )
+        print(
+            "[RESERVATION-START-CLICK-REPEAT-WAIT] "
+            f"phase=after-batch rounds={click_repeat_count} "
+            f"wait_sec={batch_wait_seconds:.2f} "
+            f"range_sec="
+            f"{RESERVATION_START_CLICK_REPEAT_BATCH_WAIT_BASE_SEC - RESERVATION_START_CLICK_REPEAT_BATCH_WAIT_JITTER_SEC:.1f}-"
+            f"{RESERVATION_START_CLICK_REPEAT_BATCH_WAIT_BASE_SEC + RESERVATION_START_CLICK_REPEAT_BATCH_WAIT_JITTER_SEC:.1f}"
+        )
+        if not safe_sleep(batch_wait_seconds):
+            status.set("⚠ ESC로 취소됨")
+            return
 
     status.set("전체 예약리스트 처리 종료!" if manual_start_date_clicked else "전체 예약 완료!")
 
@@ -4080,19 +4866,94 @@ def run_reservation_items(
     date_clicked_before_startup,
     auto_start_date_clicked,
     pending_only,
-    manual_start_time_window_confirmed=False,
+    manual_start_time_window_confirmed: Union[bool, str] = False,
 ):
     start_run_summary(f"run_reservation_items:repeat={repeat_count},pending={int(bool(pending_only))}")
+    wait_before_next_manual_reservation = False
+    skip_completed = pending_only
+    manual_restart_requested = False
     for round_idx in range(repeat_count):
         round_ended_after_esc = False
-        for index, item in enumerate(items):
+        prepared_manual_item = (
+            items[0] if items and date_clicked_before_startup and round_idx == 0 else None
+        )
+        prepared_manual_time_window = manual_start_time_window_confirmed
+        index_cursor = 0
+        while index_cursor < len(items):
+            index = index_cursor
+            item = items[index]
+            index_cursor += 1
 
             if emergency_stop:
                 status.set("⚠ ESC로 취소됨")
                 print_run_summary_once("run_reservation_items_end")
                 return
-            if pending_only and "done" in tree.item(item)["tags"]:
+            if skip_completed and "done" in tree.item(item)["tags"]:
                 continue
+
+            if wait_before_next_manual_reservation and f2_mode_var.get() == "manual":
+                wait_seconds = random.uniform(
+                    MANUAL_RESERVATION_WAIT_BASE_SEC - MANUAL_RESERVATION_WAIT_JITTER_SEC,
+                    MANUAL_RESERVATION_WAIT_BASE_SEC + MANUAL_RESERVATION_WAIT_JITTER_SEC,
+                )
+                status.set(f"다음 예약 전 무작위 대기 중... ({wait_seconds:.2f}초)")
+                print(f"[MANUAL-NEXT-RESERVATION] 무작위 대기 {wait_seconds:.2f}초")
+                if not safe_sleep(wait_seconds):
+                    status.set("⚠ ESC로 취소됨")
+                    print_run_summary_once("run_reservation_items_end")
+                    return
+            wait_before_next_manual_reservation = False
+
+            if f2_mode_var.get() == "manual":
+                popup_result = (
+                    "CLEARED" if manual_restart_requested else clear_manual_start_popup()
+                )
+                manual_restart_requested = False
+                if popup_result == "STOP":
+                    status.set("❌ 예약 전 팝업 처리 실패 또는 취소 - 수동 예약 중단")
+                    print_run_summary_once("run_reservation_items_end")
+                    return
+                if popup_result == "RESTART_ALL":
+                    reset_manual_reservation_completion()
+                    items = get_tree_items_sorted_by_id()
+                    if not items:
+                        status.set("예약리스트가 비어 있어 재시작할 수 없습니다")
+                        print_run_summary_once("run_reservation_items_end")
+                        return
+                    log_popup_event(
+                        f"[MANUAL-POPUP-RESTART-ALL] next_id="
+                        f"{tree.item(items[0])['values'][0]} skip_done=False"
+                    )
+                    items, manual_start_result = run_manual_start_with_restart(items)
+                    if manual_start_result is None:
+                        print_run_summary_once("run_reservation_items_end")
+                        return
+                    date_prepared, prepared_manual_time_window = manual_start_result
+                    prepared_manual_item = items[0] if date_prepared else None
+                    skip_completed = False
+                    index_cursor = 0
+                    continue
+                if popup_result == "CLEARED":
+                    items = [
+                        candidate for candidate in get_tree_items_sorted_by_id()
+                        if "done" not in tree.item(candidate)["tags"]
+                    ]
+                    if not items:
+                        print_run_summary_once("run_reservation_items_end")
+                        return True
+                    log_popup_event(
+                        f"[MANUAL-LIST-RESTART] popup=cleared "
+                        f"next_id={tree.item(items[0])['values'][0]} skip_done=True"
+                    )
+                    items, manual_start_result = run_manual_start_with_restart(items)
+                    if manual_start_result is None:
+                        print_run_summary_once("run_reservation_items_end")
+                        return
+                    date_prepared, prepared_manual_time_window = manual_start_result
+                    prepared_manual_item = items[0] if date_prepared else None
+                    skip_completed = True
+                    index_cursor = 0
+                    continue
 
             values = tree.item(item)["values"]
 
@@ -4111,11 +4972,13 @@ def run_reservation_items(
             date_already_clicked = (
                 date_clicked_before_startup and round_idx == 0 and index == 0
             )
-            manual_time_window_confirmed = (
-                manual_start_time_window_confirmed
-                and round_idx == 0
-                and index == 0
-            )
+            manual_time_window_confirmed = False
+            if f2_mode_var.get() == "manual":
+                date_already_clicked = item == prepared_manual_item
+                manual_time_window_confirmed = (
+                    date_already_clicked and prepared_manual_time_window
+                )
+                prepared_manual_item = None
             if f2_mode_var.get() == "manual" and not date_already_clicked:
                 manual_time_window_confirmed = click_manual_date_with_retry(
                     res["date"], res["id"]
@@ -4123,6 +4986,36 @@ def run_reservation_items(
                 if manual_time_window_confirmed is None:
                     print_run_summary_once("run_reservation_items_end")
                     return
+                if manual_time_window_confirmed == "RESTART_ALL":
+                    reset_manual_reservation_completion()
+                    items = get_tree_items_sorted_by_id()
+                    if not items:
+                        status.set("예약리스트가 비어 있어 재시작할 수 없습니다")
+                        print_run_summary_once("run_reservation_items_end")
+                        return
+                    log_popup_event(
+                        f"[MANUAL-POPUP-RESTART-ALL] next_id="
+                        f"{tree.item(items[0])['values'][0]} skip_done=False"
+                    )
+                    items, manual_start_result = run_manual_start_with_restart(items)
+                    if manual_start_result is None:
+                        print_run_summary_once("run_reservation_items_end")
+                        return
+                    date_prepared, prepared_manual_time_window = manual_start_result
+                    prepared_manual_item = items[0] if date_prepared else None
+                    skip_completed = False
+                    index_cursor = 0
+                    continue
+                if manual_time_window_confirmed == "RESTART":
+                    manual_restart_requested = True
+                    index_cursor = 0
+                    skip_completed = True
+                    continue
+            if (
+                f2_mode_var.get() == "manual"
+                and manual_time_window_confirmed == "SKIP_DATE"
+            ):
+                continue
             if (
                 f2_mode_var.get() != "manual"
                 and calendar_click_mode.get() == "auto"
@@ -4141,7 +5034,10 @@ def run_reservation_items(
             if time_window_confirmed:
                 started_at = time.monotonic()
                 try:
-                    result = run_reservation(res, time_window_confirmed=True)
+                    result = run_reservation(
+                        res, time_window_confirmed=True,
+                        monitor_manual_stall=f2_mode_var.get() == "manual",
+                    )
                 except Exception:
                     record_run_attempt("EXCEPTION", time.monotonic() - started_at, had_exception=True)
                     print_run_summary_once("run_reservation_items_exception")
@@ -4149,12 +5045,24 @@ def run_reservation_items(
             else:
                 started_at = time.monotonic()
                 try:
-                    result = run_reservation(res)
+                    result = run_reservation(
+                        res, monitor_manual_stall=f2_mode_var.get() == "manual"
+                    )
                 except Exception:
                     record_run_attempt("EXCEPTION", time.monotonic() - started_at, had_exception=True)
                     print_run_summary_once("run_reservation_items_exception")
                     raise
             record_run_attempt(result, time.monotonic() - started_at)
+            if result == "MANUAL_STALLED" and f2_mode_var.get() == "manual":
+                if not recover_manual_stall("reservation"):
+                    print_run_summary_once("run_reservation_items_end")
+                    return
+                items = get_tree_items_sorted_by_id()
+                manual_restart_requested = True
+                prepared_manual_item = None
+                skip_completed = False
+                index_cursor = 0
+                continue
             if result == "MANUAL_LIST_FINISHED":
                 print_run_summary_once("run_reservation_items_end")
                 return True
@@ -4174,6 +5082,7 @@ def run_reservation_items(
                     status.set("⚠ ESC로 취소됨")
                     print_run_summary_once("run_reservation_items_end")
                     return
+                wait_before_next_manual_reservation = True
                 continue
 
             if result == "STOP":
@@ -4194,6 +5103,7 @@ def run_reservation_items(
                     status.set("❌ 예약창 정리 실패 - 마우스 입력 없이 자동 실행 중지")
                     print_run_summary_once("run_reservation_items_end")
                     return
+            wait_before_next_manual_reservation = True
 
         if (
             round_idx < repeat_count - 1
@@ -4204,6 +5114,7 @@ def run_reservation_items(
                 status.set("❌ 예약창 정리 실패 - 마우스 입력 없이 자동 실행 중지")
                 print_run_summary_once("run_reservation_items_end")
                 return
+            wait_before_next_manual_reservation = False
 
     print_run_summary_once("run_reservation_items_end")
     return True
@@ -4472,6 +5383,45 @@ ensure_admin()
 root = tk.Tk()
 root.title("도시공사 예약 자동화 — 초고속 최종 버전")
 
+root.rowconfigure(0, weight=1)
+root.columnconfigure(0, weight=1)
+ui_canvas = tk.Canvas(root, highlightthickness=0)
+ui_y_scroll = ttk.Scrollbar(root, orient="vertical", command=ui_canvas.yview)
+ui_x_scroll = ttk.Scrollbar(root, orient="horizontal", command=ui_canvas.xview)
+ui_canvas.configure(yscrollcommand=ui_y_scroll.set, xscrollcommand=ui_x_scroll.set)
+ui_canvas.grid(row=0, column=0, sticky="nsew")
+ui_y_scroll.grid(row=0, column=1, sticky="ns")
+ui_x_scroll.grid(row=1, column=0, sticky="ew")
+ui_content = ttk.Frame(ui_canvas)
+ui_content_window = ui_canvas.create_window((0, 0), window=ui_content, anchor="nw")
+
+
+def update_ui_scroll_region(event=None):
+    ui_canvas.itemconfigure(
+        ui_content_window, width=max(ui_content.winfo_reqwidth(), ui_canvas.winfo_width())
+    )
+    ui_canvas.configure(scrollregion=ui_canvas.bbox("all"))
+
+
+def scroll_main_ui(event):
+    if event.widget.winfo_toplevel() != root:
+        return
+    if event.widget.winfo_class() in ("Listbox", "Treeview", "Text", "TCombobox", "Spinbox", "TSpinbox"):
+        return
+    if not event.delta:
+        return
+    steps = -int(event.delta / 120) if abs(event.delta) >= 120 else (-1 if event.delta > 0 else 1)
+    if event.state & 0x0001:
+        ui_canvas.xview_scroll(steps, "units")
+    else:
+        ui_canvas.yview_scroll(steps, "units")
+    return "break"
+
+
+ui_content.bind("<Configure>", update_ui_scroll_region)
+ui_canvas.bind("<Configure>", update_ui_scroll_region)
+root.bind("<MouseWheel>", scroll_main_ui, add="+")
+
 combo_style = ttk.Style(root)
 if "clam" in combo_style.theme_names():
     combo_style.theme_use("clam")
@@ -4493,8 +5443,8 @@ combo_style.map(
 def place_window_top_right(margin_x=12, margin_y=10):
     # 위젯 배치 후 실제 창 크기를 기준으로 우상단 위치를 계산한다.
     root.update_idletasks()
-    win_w = root.winfo_width()
-    win_h = root.winfo_height()
+    win_w = min(ui_content.winfo_reqwidth() + ui_y_scroll.winfo_reqwidth(), root.winfo_screenwidth() - 40)
+    win_h = min(ui_content.winfo_reqheight() + ui_x_scroll.winfo_reqheight(), root.winfo_screenheight() - 100)
     scr_w = root.winfo_screenwidth()
     x = max(0, scr_w - win_w - margin_x)
     y = max(0, margin_y)
@@ -4508,6 +5458,7 @@ def format_points(points):
 def build_process_coordinate_summary_text():
     lines = []
     lines.append("[도시공사 예약 자동화 - 전체공정 좌표 정리]")
+    lines.append("UI 이동: 오른쪽/아래 스크롤바, 마우스 휠(세로), Shift+휠(가로). 목록 위에서는 목록 자체 스크롤.")
     lines.append("")
     lines.append("1) 공통/초기")
     lines.append(f"- 브라우저 포커스 클릭 좌표: ({click_x_var.get()},{click_y_var.get()})")
@@ -4516,9 +5467,9 @@ def build_process_coordinate_summary_text():
     lines.append(f"- F5 전 대기: {REFRESH_PRE_F5_DELAY_SEC:.2f}초")
     lines.append("")
     lines.append("2) 달력 단계")
-    lines.append(f"- 5주 달력 경계: LT{calendar_bounds['5week']['lt']} ~ RB{calendar_bounds['5week']['rb']}")
+    lines.append(f"- 5주 날짜 좌표: 일~토 X={CALENDAR_5WEEK_COLUMN_X}, 1~5주 Y={tuple(CALENDAR_5WEEK_FIRST_ROW_Y + row * CALENDAR_5WEEK_ROW_STEP_Y for row in range(5))}")
     lines.append(f"- 6주 달력 경계: LT{calendar_bounds['6week']['lt']} ~ RB{calendar_bounds['6week']['rb']}")
-    lines.append("- 날짜 클릭 좌표: 위 경계 기반 계산(get_date_position)")
+    lines.append("- 날짜 클릭·색상 감지 좌표: 5주는 지정 좌표, 6주는 경계 기반 계산(get_date_position)")
     lines.append("")
     lines.append("3) 시간 단계")
     lines.append(f"- 시간창 열림 마커: {format_points(TIME_WINDOW_MARKERS)}")
@@ -4582,9 +5533,18 @@ def build_process_coordinate_summary_text():
     lines.append("")
     lines.append("8) 자동(F2) 보조 좌표")
     lines.append(f"- 수동 시작/반복: 첫 클릭 전후 {MANUAL_ERROR_POPUP_POSITION}의 RGB={MANUAL_ERROR_POPUP_COLOR} 감지 → 0.1초 대기 → 같은 좌표 클릭 → 0.1초 → 재클릭 → 0.1초")
+    lines.append(f"- 수동 파란색 팝업: {MANUAL_ERROR_POPUP_POSITION} RGB={AUTO_START_RETRY_BLUE_COLOR} 감지 시 현재 예약 중단 → 1초 → 같은 좌표 클릭 → 1초 → 재감지 → 1초 → 색상이 남아 있으면 재클릭 후 1초 → (900,990) 클릭·1초·PageUp·1초를 두 번 실행 → 완료 표시만 초기화 후 목록 처음부터 재시작. 로딩 타임아웃 복구와 별도")
+    lines.append(f"- 수동 예약 목록: 성공/예약 불가 처리 후 다음 예약 전 {MANUAL_RESERVATION_WAIT_BASE_SEC:.1f}초 ± {MANUAL_RESERVATION_WAIT_JITTER_SEC:.1f}초 무작위 추가 대기 (기존 유지)")
+    lines.append(f"- 예약목록 반복: 관내예약 클릭 회차마다 UI에 설정한 {list_repeat_count_var.get()}회 그대로 반복 (목록 간 별도 대기 없음)")
+    lines.append(f"- 수동모드 관내예약 클릭 반복: 기준 {reservation_click_repeat_count_var.get()}회 ± {RESERVATION_START_CLICK_REPEAT_COUNT_JITTER}회 무작위 반복 (최소 1회). 클릭 회차 사이 {RESERVATION_START_CLICK_REPEAT_WAIT_BASE_SEC:.1f}초 ± {RESERVATION_START_CLICK_REPEAT_WAIT_JITTER_SEC:.1f}초 대기, 전체 반복 완료 후 {RESERVATION_START_CLICK_REPEAT_BATCH_WAIT_BASE_SEC:.1f}초 ± {RESERVATION_START_CLICK_REPEAT_BATCH_WAIT_JITTER_SEC:.1f}초 대기. 자동모드에서는 관내예약 클릭 반복 횟수를 적용하지 않고 예약리스트 반복횟수만 적용")
     lines.append(f"- 수동 오류창 검사는 마우스 이동 없이 수행, 마우스 오버 색상 {MANUAL_ERROR_POPUP_HOVER_COLOR}도 감지/닫힘 확인에 포함")
     lines.append("- 수동 팝업 검사 로그: MANUAL-POPUP-CHECK에 좌표/실제 RGB/기준색/matched 기록, 미감지 시 MANUAL-START 후 첫 클릭 진행")
-    lines.append("- 수동 개발도구 팝업: (579,705), RGB=(240,248,255) 감지 시 클릭 → 0.1초 → 재클릭 → 0.1초 → 닫힘 확인 → PageUp → 0.3초 → 시작 전 검사부터 재시작")
+    lines.append(f"- 팝업 별도 로그: {POPUP_LOG_DIR}의 popup_YYYYMMDD.log에 UTF-8로 누적 저장. 복구 후 재시작 클릭 완료 시 최근 2분·최대 300건의 시작 흐름/실패 원인과 복구 기록을 함께 저장. 달력 OCR 문자열·소요시간, 클릭/PageUp 전후 창 제목·클래스·PID·핸들, 파란색 재감지 RGB·대기시간 기록. 복구 실패는 파일에 저장하지 않음.")
+    lines.append("- 진단 스크린샷: 최근 3시간 보관. 실행 시 및 실행 중 10분마다 진단 폴더의 프로그램 생성 PNG만 수정시각 기준으로 정리 (로그/기타 파일/하위 폴더 제외).")
+    lines.append(f"- 수동 정체 복구: 달력 연·월 확인 실패 또는 로딩 제한시간 초과가 같은 단계에서 {MANUAL_STALL_FAILURE_LIMIT}회 연속 발생하거나 예약 내부 단계가 진행 없이 {MANUAL_STALL_FAILURE_LIMIT}회 반복되면 완료 표시만 전체 초기화(예약 행 유지) → {MANUAL_STALL_BEFORE_PAGE_UP_DELAY_SEC:.1f}초 대기 → PageUp → {MANUAL_START_RETRY_AFTER_PAGE_UP_DELAY_SEC:.1f}초 대기 → PageUp → {MANUAL_START_RETRY_AFTER_PAGE_UP_DELAY_SEC:.1f}초 대기 → 예약 1번부터 재시작. 정상적인 다음 예약 이동은 정체로 세지 않음.")
+    lines.append(f"- 수동 개발도구 팝업: (579,705), RGB=(240,248,255) 감지 → {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → 현재 예약 작업 중단 및 {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → 팝업 클릭 → {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → 팝업 좌표 재감지 후 {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → 감지 시에만 팝업 재클릭 후 {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → (900,990) 클릭 후 {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → PageUp 후 {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → 처음부터 재실행")
+    lines.append("- 수동 예약 항목 시작 전 및 날짜 클릭 직전(첫 날짜/재클릭 포함) 팝업 검사: 파란색·개발도구 팝업은 복구 성공 후 목록 처음부터, 일반 오류 팝업은 완료 항목을 유지하고 미완료 항목부터 재시작")
+    lines.append("- 수동 날짜 클릭: 마우스를 달력 밖 (900,990)으로 이동(클릭 없음) 후 0.1초 대기해 강조색 해제. 날짜 좌표는 마우스 이동 없이 픽셀만 감지하며 RGB=(255,255,255) 정확히 일치할 때 클릭. 미일치 시 시간창 확인·예약 실행·완료 표시 없이 다음 예약으로 진행. 첫 날짜와 재클릭에도 동일 적용.")
     lines.append(f"- 수동 시작 전 팝업: 닫힘을 최대 {MANUAL_START_POPUP_CLOSE_TIMEOUT_SEC:.1f}초 확인, 미확인 시 첫 클릭 없이 해당 실행 중단")
     lines.append("- 자동 실행 준비 클릭: (235,325) [엔터 기록]")
     lines.append(f"- 자동 실행 로딩 확인: 클릭 직후 ({AUTO_START_LOADING_CHECK_X},{AUTO_START_LOADING_CHECK_Y}) RGB={AUTO_START_LOADING_COLOR} 허용오차 ±{AUTO_START_LOADING_COLOR_TOL} 적용, 출현 후 사라지면 즉시 완료, 대기 간격 {AUTO_START_LOADING_POLL_SEC:.3f}초, 시작/완료 합산 제한 {AUTO_START_LOADING_TIMEOUT_SEC:.1f}초, 미감지 시 재클릭하지 않고 달력 목표 월 확인으로 계속 진행")
@@ -4674,7 +5634,7 @@ def show_process_coordinate_window():
 
 # 버튼 색상 스타일 정의
 tk.Button(
-    root,
+    ui_content,
     text="전체 예약 시작(자동반복 활성화)",
     command=start_on_enter,
     bg="#4CAF50",
@@ -4686,7 +5646,7 @@ tk.Button(
 ).grid(row=12, column=0, columnspan=2, padx=2, pady=2)
 
 tk.Button(
-    root,
+    ui_content,
     text="선택 예약 실행",
     command=run_selected,
     bg="#FFF176",
@@ -4712,7 +5672,7 @@ def start_reservation_test_now():
 
 
 tk.Button(
-    root,
+    ui_content,
     text="예약 테스트(즉시)",
     command=start_reservation_test_now,
     bg="#90CAF9",
@@ -4725,13 +5685,13 @@ tk.Button(
 
 warmup_enabled_var = tk.BooleanVar(value=True)
 ttk.Checkbutton(
-    root, text="목표시간 전 읽기 전용 워밍업", variable=warmup_enabled_var
+    ui_content, text="목표시간 전 읽기 전용 워밍업", variable=warmup_enabled_var
 ).grid(row=41, column=0, columnspan=3, sticky="w")
 ttk.Button(
-    root, text="워밍업만 테스트", command=test_readonly_warmup_now
+    ui_content, text="워밍업만 테스트", command=test_readonly_warmup_now
 ).grid(row=41, column=3, columnspan=2)
 ttk.Label(
-    root, text="자동 모드: 5/4/3/2분·10초 전, 2초 전부터 신규 작업 금지\n"
+    ui_content, text="자동 모드: 5/4/3/2분·10초 전, 2초 전부터 신규 작업 금지\n"
                "영역 (273,384)~(686,489) 읽기만 수행 / 클릭·새로고침 없음"
 ).grid(row=42, column=0, columnspan=5, sticky="w")
 
@@ -4762,7 +5722,8 @@ sync_hour_var = tk.StringVar(value="00")
 sync_min_var = tk.StringVar(value="00")
 repeat_time_var = tk.IntVar(value=20)
 repeat_exec_sec_var = tk.IntVar(value=5)
-list_repeat_count_var = tk.IntVar(value=1)
+list_repeat_count_var = tk.IntVar(value=10)
+reservation_click_repeat_count_var = tk.IntVar(value=10)
 
 status = tk.StringVar(value="대기 중")
 
@@ -4785,7 +5746,7 @@ def persist_court_people_state(*_):
     with open(UI_STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
 
-settings_frame = ttk.LabelFrame(root, text="ui 및 코드 수정")
+settings_frame = ttk.LabelFrame(ui_content, text="ui 및 코드 수정")
 settings_frame.grid(row=0, column=0, columnspan=5, sticky="ew", padx=2, pady=(2, 4))
 
 ttk.Label(settings_frame, text="").grid(row=0, column=0, padx=(4, 6), pady=(2, 2), sticky="w")
@@ -4854,6 +5815,17 @@ repeat_list_frame.grid(row=7, column=2, sticky="w")
 ttk.Entry(repeat_list_frame, textvariable=list_repeat_count_var, width=6).grid(row=0, column=0, sticky="w")
 ttk.Label(repeat_list_frame, text="회").grid(row=0, column=1, padx=(4, 0))
 
+ttk.Label(settings_frame, text="8").grid(row=8, column=0, padx=(4, 6), sticky="w")
+ttk.Label(settings_frame, text="수동모드 관내예약 클릭횟수 기준 (±3회 랜덤)").grid(row=8, column=1, sticky="w")
+reservation_click_repeat_frame = ttk.Frame(settings_frame)
+reservation_click_repeat_frame.grid(row=8, column=2, sticky="w")
+ttk.Entry(
+    reservation_click_repeat_frame,
+    textvariable=reservation_click_repeat_count_var,
+    width=6,
+).grid(row=0, column=0, sticky="w")
+ttk.Label(reservation_click_repeat_frame, text="회").grid(row=0, column=1, padx=(4, 0))
+
 def on_schedule_setting_changed(*_):
     global sync_done_for_target
     sync_done_for_target = False
@@ -4866,34 +5838,34 @@ sync_offset_var.trace_add("write", on_schedule_setting_changed)
 
 
 
-ttk.Label(root, text="예약 조건 설정").grid(row=4, column=0, columnspan=5)
+ttk.Label(ui_content, text="예약 조건 설정").grid(row=4, column=0, columnspan=5)
 
 date_var = tk.StringVar()
 court_var = tk.StringVar()
 people_var = tk.StringVar()
 
-date_listbox = tk.Listbox(root, selectmode=tk.MULTIPLE, height=7, width=14, exportselection=False)
+date_listbox = tk.Listbox(ui_content, selectmode=tk.MULTIPLE, height=7, width=14, exportselection=False)
 date_listbox.grid(row=5, column=0, rowspan=5, padx=2, pady=2)
 
-time_listbox = tk.Listbox(root, selectmode=tk.MULTIPLE, height=7, width=10, exportselection=False)
+time_listbox = tk.Listbox(ui_content, selectmode=tk.MULTIPLE, height=7, width=10, exportselection=False)
 time_listbox.grid(row=5, column=2, rowspan=5, padx=2, pady=2)
 for t in TIME_OPTIONS:
     time_listbox.insert(tk.END, t)
 refresh_time_listbox_height()
 
-tk.Button(root, text="전체", command=lambda: select_date_by_rule("all"), bg="#E3F2FD", activebackground="#BBDEFB", fg="black", font=("맑은 고딕", 9)).grid(row=5, column=1, padx=2, pady=1, sticky="ew")
-tk.Button(root, text="주중", command=lambda: select_date_by_rule("weekday"), bg="#E3F2FD", activebackground="#BBDEFB", fg="black", font=("맑은 고딕", 9)).grid(row=6, column=1, padx=2, pady=1, sticky="ew")
-tk.Button(root, text="주말", command=lambda: select_date_by_rule("weekend"), bg="#E3F2FD", activebackground="#BBDEFB", fg="black", font=("맑은 고딕", 9)).grid(row=7, column=1, padx=2, pady=1, sticky="ew")
-tk.Button(root, text="수금", command=lambda: select_date_by_rule("wf"), bg="#E3F2FD", activebackground="#BBDEFB", fg="black", font=("맑은 고딕", 9)).grid(row=8, column=1, padx=2, pady=1, sticky="ew")
-tk.Button(root, text="다음달", command=set_next_month_dates, bg="#E3F2FD", activebackground="#BBDEFB", fg="black", font=("맑은 고딕", 9)).grid(row=9, column=1, padx=2, pady=1, sticky="ew")
+tk.Button(ui_content, text="전체", command=lambda: select_date_by_rule("all"), bg="#E3F2FD", activebackground="#BBDEFB", fg="black", font=("맑은 고딕", 9)).grid(row=5, column=1, padx=2, pady=1, sticky="ew")
+tk.Button(ui_content, text="주중", command=lambda: select_date_by_rule("weekday"), bg="#E3F2FD", activebackground="#BBDEFB", fg="black", font=("맑은 고딕", 9)).grid(row=6, column=1, padx=2, pady=1, sticky="ew")
+tk.Button(ui_content, text="주말", command=lambda: select_date_by_rule("weekend"), bg="#E3F2FD", activebackground="#BBDEFB", fg="black", font=("맑은 고딕", 9)).grid(row=7, column=1, padx=2, pady=1, sticky="ew")
+tk.Button(ui_content, text="수금", command=lambda: select_date_by_rule("wf"), bg="#E3F2FD", activebackground="#BBDEFB", fg="black", font=("맑은 고딕", 9)).grid(row=8, column=1, padx=2, pady=1, sticky="ew")
+tk.Button(ui_content, text="다음달", command=set_next_month_dates, bg="#E3F2FD", activebackground="#BBDEFB", fg="black", font=("맑은 고딕", 9)).grid(row=9, column=1, padx=2, pady=1, sticky="ew")
 
-tk.Button(root, text="전체", command=lambda: select_time_by_rule("all"), bg="#FFF8E1", activebackground="#FFECB3", fg="black", font=("맑은 고딕", 9)).grid(row=5, column=3, padx=2, pady=1, sticky="ew")
-tk.Button(root, text="오전", command=lambda: select_time_by_rule("morning"), bg="#FFF8E1", activebackground="#FFECB3", fg="black", font=("맑은 고딕", 9)).grid(row=6, column=3, padx=2, pady=1, sticky="ew")
-tk.Button(root, text="오후", command=lambda: select_time_by_rule("afternoon"), bg="#FFF8E1", activebackground="#FFECB3", fg="black", font=("맑은 고딕", 9)).grid(row=7, column=3, padx=2, pady=1, sticky="ew")
-tk.Button(root, text="야간", command=lambda: select_time_by_rule("night"), bg="#FFF8E1", activebackground="#FFECB3", fg="black", font=("맑은 고딕", 9)).grid(row=8, column=3, padx=2, pady=1, sticky="ew")
-tk.Button(root, text="10~16", command=lambda: select_time_by_rule("10to16"), bg="#FFF8E1", activebackground="#FFECB3", fg="black", font=("맑은 고딕", 9)).grid(row=9, column=3, padx=2, pady=1, sticky="ew")
+tk.Button(ui_content, text="전체", command=lambda: select_time_by_rule("all"), bg="#FFF8E1", activebackground="#FFECB3", fg="black", font=("맑은 고딕", 9)).grid(row=5, column=3, padx=2, pady=1, sticky="ew")
+tk.Button(ui_content, text="오전", command=lambda: select_time_by_rule("morning"), bg="#FFF8E1", activebackground="#FFECB3", fg="black", font=("맑은 고딕", 9)).grid(row=6, column=3, padx=2, pady=1, sticky="ew")
+tk.Button(ui_content, text="오후", command=lambda: select_time_by_rule("afternoon"), bg="#FFF8E1", activebackground="#FFECB3", fg="black", font=("맑은 고딕", 9)).grid(row=7, column=3, padx=2, pady=1, sticky="ew")
+tk.Button(ui_content, text="야간", command=lambda: select_time_by_rule("night"), bg="#FFF8E1", activebackground="#FFECB3", fg="black", font=("맑은 고딕", 9)).grid(row=8, column=3, padx=2, pady=1, sticky="ew")
+tk.Button(ui_content, text="10~16", command=lambda: select_time_by_rule("10to16"), bg="#FFF8E1", activebackground="#FFECB3", fg="black", font=("맑은 고딕", 9)).grid(row=9, column=3, padx=2, pady=1, sticky="ew")
 
-court_people_frame = ttk.Frame(root)
+court_people_frame = ttk.Frame(ui_content)
 court_people_frame.grid(row=5, column=4, rowspan=2, padx=2, pady=2, sticky="n")
 
 ttk.Label(court_people_frame, text="코트").grid(row=0, column=0, sticky="w")
@@ -4921,11 +5893,11 @@ people_cb.grid(row=1, column=1, padx=(4, 0))
 court_cb.bind("<<ComboboxSelected>>", persist_court_people_state)
 people_cb.bind("<<ComboboxSelected>>", persist_court_people_state)
 
-tk.Button(root, text="날짜 선택해제", command=clear_date_selection, bg="#E0E0E0", activebackground="#D5D5D5", fg="black", font=("맑은 고딕", 9)).grid(row=10, column=0)
-tk.Button(root, text="전체삭제", command=delete_all_reservations, bg="#E57373", activebackground="#EF5350", fg="white", font=("맑은 고딕", 9)).grid(row=10, column=1)
-tk.Button(root, text="예약 추가", command=add_reservation, bg="#64B5F6", activebackground="#42A5F5", fg="black", font=("맑은 고딕", 9)).grid(row=10, column=2)
-tk.Button(root, text="예약 수정", command=modify_reservation, bg="#FFB74D", activebackground="#FFA726", fg="black", font=("맑은 고딕", 9)).grid(row=10, column=3)
-tk.Button(root, text="선택삭제", command=delete_reservation, bg="#E57373", activebackground="#EF5350", fg="white", font=("맑은 고딕", 9)).grid(row=10, column=4)
+tk.Button(ui_content, text="날짜 선택해제", command=clear_date_selection, bg="#E0E0E0", activebackground="#D5D5D5", fg="black", font=("맑은 고딕", 9)).grid(row=10, column=0)
+tk.Button(ui_content, text="전체삭제", command=delete_all_reservations, bg="#E57373", activebackground="#EF5350", fg="white", font=("맑은 고딕", 9)).grid(row=10, column=1)
+tk.Button(ui_content, text="예약 추가", command=add_reservation, bg="#64B5F6", activebackground="#42A5F5", fg="black", font=("맑은 고딕", 9)).grid(row=10, column=2)
+tk.Button(ui_content, text="예약 수정", command=modify_reservation, bg="#FFB74D", activebackground="#FFA726", fg="black", font=("맑은 고딕", 9)).grid(row=10, column=3)
+tk.Button(ui_content, text="선택삭제", command=delete_reservation, bg="#E57373", activebackground="#EF5350", fg="white", font=("맑은 고딕", 9)).grid(row=10, column=4)
 
 # 기본 조건: 날짜/시간은 자동 선택하지 않고 사용자가 직접 선택한다.
 fill_date_list_until_day(17)
@@ -4933,7 +5905,7 @@ date_listbox.selection_clear(0, tk.END)
 time_listbox.selection_clear(0, tk.END)
 
 columns = ("id", "date", "time", "court", "people")
-tree = ttk.Treeview(root, columns=columns, show="headings", height=6, selectmode="extended")
+tree = ttk.Treeview(ui_content, columns=columns, show="headings", height=6, selectmode="extended")
 tree.grid(row=11, column=0, columnspan=5)
 tree.tag_configure("done", background="#c8f7c5")
 
@@ -4962,7 +5934,7 @@ tree.column("time", width=60)
 tree.column("court", width=50)
 tree.column("people", width=50)
 
-ttk.Label(root, textvariable=status).grid(row=13, column=0, columnspan=5)
+ttk.Label(ui_content, textvariable=status).grid(row=13, column=0, columnspan=5)
 
 # F2 모드
 f2_mode_var = tk.StringVar(value="manual")
@@ -4979,8 +5951,8 @@ def set_f2_auto():
     with open(settings_path("f2_settings.txt"), "w") as f:
         f.write("auto")
 
-f2_manual_radio = ttk.Radiobutton(root, text="F2 수동", variable=f2_mode_var, value="manual", command=set_f2_manual)
-f2_auto_radio  = ttk.Radiobutton(root, text="F2 자동", variable=f2_mode_var, value="auto", command=set_f2_auto)
+f2_manual_radio = ttk.Radiobutton(ui_content, text="F2 수동", variable=f2_mode_var, value="manual", command=set_f2_manual)
+f2_auto_radio  = ttk.Radiobutton(ui_content, text="F2 자동", variable=f2_mode_var, value="auto", command=set_f2_auto)
 
 f2_manual_radio.grid(row=14, column=0)
 f2_auto_radio.grid(row=14, column=1)
@@ -5095,8 +6067,8 @@ def set_calendar_click_auto():
     with open(settings_path("calendar_click_settings.txt"), "w") as f:
         f.write("auto")
 
-calendar_manual_radio = ttk.Radiobutton(root, text="달력 수동 클릭", variable=calendar_click_mode, value="manual", command=set_calendar_click_manual)
-calendar_auto_radio = ttk.Radiobutton(root, text="달력 자동 클릭", variable=calendar_click_mode, value="auto", command=set_calendar_click_auto)
+calendar_manual_radio = ttk.Radiobutton(ui_content, text="달력 수동 클릭", variable=calendar_click_mode, value="manual", command=set_calendar_click_manual)
+calendar_auto_radio = ttk.Radiobutton(ui_content, text="달력 자동 클릭", variable=calendar_click_mode, value="auto", command=set_calendar_click_auto)
 
 calendar_manual_radio.grid(row=15, column=0)
 calendar_auto_radio.grid(row=15, column=1)
@@ -5114,8 +6086,8 @@ def set_calendar_6week():
     with open(settings_path("calendar_settings.txt"), "w") as f:
         f.write("6week")
 
-calendar5_radio = ttk.Radiobutton(root, text="달력 5주", variable=calendar_mode_var, value="5week", command=set_calendar_5week)
-calendar6_radio = ttk.Radiobutton(root, text="달력 6주", variable=calendar_mode_var, value="6week", command=set_calendar_6week)
+calendar5_radio = ttk.Radiobutton(ui_content, text="달력 5주", variable=calendar_mode_var, value="5week", command=set_calendar_5week)
+calendar6_radio = ttk.Radiobutton(ui_content, text="달력 6주", variable=calendar_mode_var, value="6week", command=set_calendar_6week)
 
 calendar5_radio.grid(row=16, column=0)
 calendar6_radio.grid(row=16, column=1)
@@ -5123,8 +6095,8 @@ calendar6_radio.grid(row=16, column=1)
 # 결제 모드
 mode_var = tk.StringVar(value="wait")
 
-wait_check = ttk.Radiobutton(root, text="대기", variable=mode_var, value="wait")
-pay_check = ttk.Radiobutton(root, text="결제", variable=mode_var, value="pay")
+wait_check = ttk.Radiobutton(ui_content, text="대기", variable=mode_var, value="wait")
+pay_check = ttk.Radiobutton(ui_content, text="결제", variable=mode_var, value="pay")
 
 wait_check.grid(row=17, column=0)
 pay_check.grid(row=17, column=1)
@@ -5137,23 +6109,23 @@ pay_delay_var = tk.DoubleVar(value=0.05)
 calendar_delay_var = tk.DoubleVar(value=0.05)
 court_delay_var = tk.DoubleVar(value=0.05)
 
-ttk.Label(root, text="클릭 딜레이").grid(row=18, column=0)
-ttk.Entry(root, textvariable=click_delay_var, width=5).grid(row=18, column=1)
+ttk.Label(ui_content, text="클릭 딜레이").grid(row=18, column=0)
+ttk.Entry(ui_content, textvariable=click_delay_var, width=5).grid(row=18, column=1)
 
-ttk.Label(root, text="키 입력 딜레이").grid(row=19, column=0)
-ttk.Entry(root, textvariable=press_delay_var, width=5).grid(row=19, column=1)
+ttk.Label(ui_content, text="키 입력 딜레이").grid(row=19, column=0)
+ttk.Entry(ui_content, textvariable=press_delay_var, width=5).grid(row=19, column=1)
 
-ttk.Label(root, text="페이지 이동 딜레이").grid(row=20, column=0)
-ttk.Entry(root, textvariable=page_delay_var, width=5).grid(row=20, column=1)
+ttk.Label(ui_content, text="페이지 이동 딜레이").grid(row=20, column=0)
+ttk.Entry(ui_content, textvariable=page_delay_var, width=5).grid(row=20, column=1)
 
-ttk.Label(root, text="결제 단계 딜레이").grid(row=21, column=0)
-ttk.Entry(root, textvariable=pay_delay_var, width=5).grid(row=21, column=1)
+ttk.Label(ui_content, text="결제 단계 딜레이").grid(row=21, column=0)
+ttk.Entry(ui_content, textvariable=pay_delay_var, width=5).grid(row=21, column=1)
 
-ttk.Label(root, text="달력 클릭 딜레이").grid(row=22, column=0)
-ttk.Entry(root, textvariable=calendar_delay_var, width=5).grid(row=22, column=1)
+ttk.Label(ui_content, text="달력 클릭 딜레이").grid(row=22, column=0)
+ttk.Entry(ui_content, textvariable=calendar_delay_var, width=5).grid(row=22, column=1)
 
-ttk.Label(root, text="코트 선택 딜레이").grid(row=23, column=0)
-ttk.Entry(root, textvariable=court_delay_var, width=5).grid(row=23, column=1)
+ttk.Label(ui_content, text="코트 선택 딜레이").grid(row=23, column=0)
+ttk.Entry(ui_content, textvariable=court_delay_var, width=5).grid(row=23, column=1)
 
 # 프로필 전환 시 현재 입력값을 저장하고 선택한 프로필의 사용자 값을 복원한다.
 delay_profile_values = {
@@ -5206,10 +6178,10 @@ def set_profile_normal():
 def set_profile_safe():
     select_delay_profile("SAFE")
 
-tk.Button(root, text="빠름", command=set_profile_fast, bg="#E57373", activebackground="#EF5350", fg="white", font=("맑은 고딕", 9)).grid(row=24, column=0)
-tk.Button(root, text="보통", command=set_profile_normal, bg="#FFF176", activebackground="#FFEE58", fg="black", font=("맑은 고딕", 9)).grid(row=24, column=1)
-tk.Button(root, text="안정", command=set_profile_safe, bg="#81C784", activebackground="#66BB6A", fg="black", font=("맑은 고딕", 9)).grid(row=24, column=2)
-tk.Button(root, text="전체공정 좌표보기", command=show_process_coordinate_window, bg="#B3E5FC", activebackground="#81D4FA", fg="black", font=("맑은 고딕", 9, "bold")).grid(row=24, column=3, columnspan=2, sticky="ew", padx=2)
+tk.Button(ui_content, text="빠름", command=set_profile_fast, bg="#E57373", activebackground="#EF5350", fg="white", font=("맑은 고딕", 9)).grid(row=24, column=0)
+tk.Button(ui_content, text="보통", command=set_profile_normal, bg="#FFF176", activebackground="#FFEE58", fg="black", font=("맑은 고딕", 9)).grid(row=24, column=1)
+tk.Button(ui_content, text="안정", command=set_profile_safe, bg="#81C784", activebackground="#66BB6A", fg="black", font=("맑은 고딕", 9)).grid(row=24, column=2)
+tk.Button(ui_content, text="전체공정 좌표보기", command=show_process_coordinate_window, bg="#B3E5FC", activebackground="#81D4FA", fg="black", font=("맑은 고딕", 9, "bold")).grid(row=24, column=3, columnspan=2, sticky="ew", padx=2)
 
 # 반복시간 저장
 
@@ -5249,6 +6221,7 @@ def save_ui_state():
         "repeat_time": repeat_time_var.get(),
         "repeat_exec_sec": repeat_exec_sec_var.get(),
         "list_repeat_count": list_repeat_count_var.get(),
+        "reservation_click_repeat_count": reservation_click_repeat_count_var.get(),
     }
     delays = {}
     for name, variable in get_delay_variables().items():
@@ -5366,6 +6339,13 @@ def load_ui_state():
     if list_repeat_raw is not None:
         try:
             list_repeat_count_var.set(max(1, int(list_repeat_raw)))
+        except:
+            pass
+
+    click_repeat_raw = data.get("reservation_click_repeat_count", None)
+    if click_repeat_raw is not None:
+        try:
+            reservation_click_repeat_count_var.set(max(1, int(click_repeat_raw)))
         except:
             pass
 
@@ -5914,6 +6894,7 @@ def esc_poll_tick():
         root.after(ESC_POLL_TICK_MS, esc_poll_tick)
 
 # 반복 폴링 시작
+root.after(0, window_diagnostic_cleanup_tick)
 root.after(AUTO_F2_TICK_MS, auto_f2_tick)
 root.after(AUTO_REPEAT_TICK_MS, auto_repeat_tick)
 root.after(ESC_POLL_TICK_MS, esc_poll_tick)
