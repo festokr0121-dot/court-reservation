@@ -58,6 +58,8 @@ MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC = 1.0
 MANUAL_ERROR_POPUP_POSITION = (665, 207)
 MANUAL_ERROR_POPUP_COLOR = (39, 35, 32)
 MANUAL_ERROR_POPUP_HOVER_COLOR = (0, 0, 0)
+ALREADY_RESERVED_POPUP_POSITION = (665, 207)
+ALREADY_RESERVED_POPUP_COLOR = (11, 87, 208)
 MANUAL_DEV_POPUP_POSITION = (579, 705)
 MANUAL_DEV_POPUP_COLOR = (240, 248, 255)
 MANUAL_DEV_POPUP_PAGE_UP_DELAY_SEC = 0.5
@@ -1100,6 +1102,7 @@ def send_pageup_to_reservation_window(
     click_page=True,
     focus_click_position=(REFRESH_FOCUS_X, REFRESH_FOCUS_Y),
     focused_window_only=False,
+    focus_wait_sec=0.05,
 ):
     log_manual_recovery_trace(
         f"pageup=begin action={action} click_page={click_page} "
@@ -1128,7 +1131,7 @@ def send_pageup_to_reservation_window(
     if not focused_window_only:
         ctypes.windll.user32.SetForegroundWindow(hwnd)
     focus_wait_started = time.monotonic()
-    if not safe_sleep(0.05):
+    if not safe_sleep(focus_wait_sec):
         log_manual_recovery_trace(
             f"pageup=cancelled-during-focus-wait elapsed_sec="
             f"{time.monotonic() - focus_wait_started:.3f}"
@@ -1841,7 +1844,7 @@ calendar_bounds = {
 CALENDAR_5WEEK_COLUMN_X = (95, 229, 363, 498, 632, 766, 900)
 CALENDAR_5WEEK_FIRST_ROW_Y = 285
 CALENDAR_5WEEK_ROW_STEP_Y = 120
-MANUAL_DATE_HOVER_RESET_POSITION = (900, 990)
+MANUAL_DATE_HOVER_RESET_POSITION = (15, 1000)
 MANUAL_DATE_HOVER_RESET_WAIT_SEC = 0.1
 
 def get_date_position(year, month, day):
@@ -2893,7 +2896,7 @@ def wait_for_people_input_completed(timeout=0.5):
     return False
 
 
-def page_down_and_fix(date_str, reservation_id=None):
+def page_down_and_fix(date_str, reservation_id=None, check_white=False):
     if not safe_sleep(DATE_CLICK_PREP_DELAY_SEC):
         return
 
@@ -2905,11 +2908,29 @@ def page_down_and_fix(date_str, reservation_id=None):
     y, m, d = map(int, date_str.split("-"))
     dx, dy = get_date_position(y, m, d)
 
+    if check_white and calendar_mode_var.get() == "5week":
+        pyautogui.moveTo(*MANUAL_DATE_HOVER_RESET_POSITION)
+        if not safe_sleep(MANUAL_DATE_HOVER_RESET_WAIT_SEC):
+            return
+        rgb = fast_pixel(dx, dy)
+        matched = rgb == (255, 255, 255)
+        log_popup_event(
+            f"[AUTO-LIST-DATE-COLOR] reservation={reservation_id} date={date_str} "
+            f"coord=({dx},{dy}) pointer={MANUAL_DATE_HOVER_RESET_POSITION} "
+            f"detection=pixel-only rgb={rgb} target=(255,255,255) matched={matched} "
+            f"next={'click-date' if matched else 'next-reservation'}"
+        )
+        if not matched:
+            return False
+
     if not safe_sleep(DATE_CLICK_BEFORE_CLICK_DELAY_SEC):
         return
+
     logged_date_click(date_str, dx, dy, reservation_id)
 
-    safe_sleep(calendar_delay_var.get())
+    if not safe_sleep(calendar_delay_var.get()):
+        return
+    return True
 
 # ============================
 # 색상 비교 헬퍼 (안정화 버전)
@@ -3078,9 +3099,9 @@ def detect_already_reserved_strong():
     return detect_already_reserved()
 
 def detect_already_reserved():
-    x, y = 665, 207
+    x, y = ALREADY_RESERVED_POPUP_POSITION
     r, g, b = fast_pixel_strong(x, y)
-    return (r, g, b) == (39, 35, 32)
+    return (r, g, b) == ALREADY_RESERVED_POPUP_COLOR
 
 def detect_full_agree_popup():
     # 전체동의 팝업 기준색: 주황색 (#F85E13)
@@ -3282,9 +3303,9 @@ def run_reservation(res, time_window_confirmed=False, monitor_manual_stall=False
                 if not cancel_time_window_and_continue():
                     return "STOP"
                 if f2_mode_var.get() == "manual":
-                    if not safe_click(900, 990, action="시간창 미오픈 후 예약화면 포커스"):
+                    if not safe_click(15, 1000, action="시간창 미오픈 후 예약화면 포커스"):
                         return "STOP"
-                    print("[TIME-WINDOW-FOCUS] 수동모드 포커스 클릭 coord=(900,990)")
+                    print("[TIME-WINDOW-FOCUS] 수동모드 포커스 클릭 coord=(15,1000)")
                 return NEXT_RESERVATION_AFTER_ESC
 
             selected_pos, selected_source = detect_time_slot_position(res["time"])
@@ -3884,7 +3905,7 @@ def recover_manual_blue_popup():
         log_manual_recovery_trace("popup-click-2=skipped reason=popup-not-detected")
 
     for attempt in (1, 2):
-        logged_click(900, 990, action="파란색 팝업 복구 PageUp 포커스")
+        logged_click(15, 1000, action="파란색 팝업 복구 PageUp 포커스")
         if not wait_after(f"focus-click-{attempt}"):
             return "STOP"
         action = f"manual-blue-retry-{attempt}"
@@ -3979,8 +4000,8 @@ def clear_manual_start_popup():
         else:
             log_manual_recovery_trace("popup-click-2=skipped reason=popup-not-detected")
 
-        log_manual_recovery_trace("focus-click=begin coord=(900, 990)")
-        logged_click(900, 990, action="개발자도구 복구 PageUp 포커스")
+        log_manual_recovery_trace("focus-click=begin coord=(15, 1000)")
+        logged_click(15, 1000, action="개발자도구 복구 PageUp 포커스")
         if not safe_sleep(MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC):
             discard_manual_recovery_trace("after-focus-click-cancelled")
             return "STOP"
@@ -4353,7 +4374,7 @@ def recover_manual_stall(stage):
         f"elapsed_sec={time.monotonic() - before_pageup_started:.3f}"
     )
     if not send_pageup_to_reservation_window(
-        "manual-stall-recovery", focus_click_position=(900, 990)
+        "manual-stall-recovery", focus_click_position=(15, 1000)
     ):
         status.set("❌ 정체 복구 PageUp 실패 또는 취소 - 수동 예약 중단")
         log_popup_event(f"[MANUAL-STALL] stage={stage} result=STOP reason=pageup")
@@ -4378,7 +4399,7 @@ def recover_manual_stall(stage):
         f"elapsed_sec={time.monotonic() - after_pageup_started:.3f}"
     )
     if not send_pageup_to_reservation_window(
-        "manual-stall-recovery-second", focus_click_position=(900, 990)
+        "manual-stall-recovery-second", focus_click_position=(15, 1000)
     ):
         status.set("❌ 정체 복구 두 번째 PageUp 실패 또는 취소 - 수동 예약 중단")
         log_popup_event(f"[MANUAL-STALL] stage={stage} result=STOP reason=second-pageup")
@@ -4650,7 +4671,7 @@ def start_on_enter(
                 status.set("⚠ ESC로 취소됨")
                 return
 
-            # 첫 날짜는 색상과 무관하게 클릭하고 실제 시간창 열림을 확인한다.
+            # In 5-week auto mode, white gates the date click; the opened window is still verified.
             date_pos = get_first_reservation_date_position()
             if date_pos is None:
                 status.set("❌ 예약리스트 1번 날짜를 찾지 못해 자동 시작 중단")
@@ -4660,6 +4681,63 @@ def start_on_enter(
             dx, dy = date_pos
             first_item = get_tree_items_sorted_by_id()[0]
             first_values = tree.item(first_item).get("values", [])
+            if calendar_mode_var.get() == "5week":
+                pyautogui.moveTo(*MANUAL_DATE_HOVER_RESET_POSITION)
+                if not safe_sleep(MANUAL_DATE_HOVER_RESET_WAIT_SEC):
+                    status.set("⚠ ESC로 취소됨")
+                    return
+                date_rgb = fast_pixel(dx, dy)
+                date_available = date_rgb == (255, 255, 255)
+                log_popup_event(
+                    f"[AUTO-START-DATE-COLOR] attempt={attempt} "
+                    f"reservation={first_values[0]} date={first_values[1]} "
+                    f"coord=({dx},{dy}) pointer={MANUAL_DATE_HOVER_RESET_POSITION} "
+                    f"detection=pixel-only rgb={date_rgb} target=(255,255,255) "
+                    f"matched={date_available} "
+                    f"next={'date-click-then-window-detection' if date_available else 'pageup-then-restart'}"
+                )
+                if not date_available:
+                    status.set(
+                        f"첫 예약 날짜 흰색 미감지 RGB={date_rgb} "
+                        "→ 시작 흐름 초기화 후 PageUp, 처음부터 재시도"
+                    )
+                    log_popup_event(
+                        f"[AUTO-START-RECOVERY] attempt={attempt} "
+                        "reason=first-date-not-white reset=start-flow"
+                    )
+                    if not safe_sleep(0.1):
+                        status.set("⚠ ESC로 취소됨")
+                        return
+                    logged_click(
+                        900,
+                        990,
+                        action="자동 첫 날짜 흰색 미감지 복구 포커스",
+                    )
+                    if not safe_sleep(0.1):
+                        status.set("⚠ ESC로 취소됨")
+                        return
+                    if not send_pageup_to_reservation_window(
+                        "auto-first-date-not-white",
+                        click_page=False,
+                        focused_window_only=True,
+                        focus_wait_sec=0.0,
+                    ):
+                        stop_all_automation(
+                            "❌ 첫 예약 날짜 색상 확인 실패 후 예약 브라우저 PageUp 실패"
+                        )
+                        return
+                    if not safe_sleep(0.5):
+                        status.set("⚠ ESC로 취소됨")
+                        return
+                    log_popup_event(
+                        f"[AUTO-START] attempt={attempt} step=first-date-color "
+                        f"result=NOT_WHITE rgb={date_rgb} "
+                        "date-click=skipped reset=start-flow "
+                        "wait=0.1 focus-click=(15,1000) focus-wait=0.1 "
+                        "pageup-wait=0.5 next=restart-from-start"
+                    )
+                    continue
+
             logged_date_click(
                 str(first_values[1]),
                 dx,
@@ -4667,6 +4745,11 @@ def start_on_enter(
                 first_values[0],
                 attempt=attempt,
             )
+            if calendar_mode_var.get() == "5week":
+                log_popup_event(
+                    f"[AUTO-START-DATE-COLOR] attempt={attempt} "
+                    "result=WHITE date-click=sent next=time-window-detection"
+                )
             if not safe_sleep(0.1):
                 status.set("⚠ ESC로 취소됨")
                 return
@@ -4678,6 +4761,11 @@ def start_on_enter(
             )
 
             if time_window_ready:
+                if calendar_mode_var.get() == "5week":
+                    log_popup_event(
+                        f"[AUTO-START-DATE-COLOR] attempt={attempt} "
+                        "time-window=OPEN next=continue-reservation"
+                    )
                 print(
                     f"[AUTO-START] attempt={attempt} "
                     "step=time-window result=PASS → 시간 선택 진행"
@@ -4851,7 +4939,7 @@ def finish_manual_reservation_list():
     if not safe_sleep(1.0):
         return False
     if not send_pageup_to_reservation_window(
-        "manual-list-finished", focus_click_position=(900, 990)
+        "manual-list-finished", focus_click_position=(15, 1000)
     ):
         status.set("❌ 예약 브라우저 포커스 실패 - PageUp 미전송, 반복 중단")
         return False
@@ -5018,7 +5106,16 @@ def run_reservation_items(
                 and calendar_click_mode.get() == "auto"
                 and not date_already_clicked
             ):
-                page_down_and_fix(res["date"], res["id"])
+                date_click_result = page_down_and_fix(
+                    res["date"],
+                    res["id"],
+                    check_white=calendar_mode_var.get() == "5week",
+                )
+                if date_click_result is False:
+                    continue
+                if date_click_result is None:
+                    print_run_summary_once("run_reservation_items_end")
+                    return
 
             time_window_confirmed = (
                 manual_time_window_confirmed
@@ -5467,6 +5564,8 @@ def build_process_coordinate_summary_text():
     lines.append(f"- 5주 날짜 좌표: 일~토 X={CALENDAR_5WEEK_COLUMN_X}, 1~5주 Y={tuple(CALENDAR_5WEEK_FIRST_ROW_Y + row * CALENDAR_5WEEK_ROW_STEP_Y for row in range(5))}")
     lines.append(f"- 6주 달력 경계: LT{calendar_bounds['6week']['lt']} ~ RB{calendar_bounds['6week']['rb']}")
     lines.append("- 날짜 클릭·색상 감지 좌표: 5주는 지정 좌표, 6주는 경계 기반 계산(get_date_position)")
+    lines.append("- 자동 시작 첫 예약 날짜(5주): 날짜 클릭 전 픽셀 흰색 확인. 흰색이 아니면 현재 시작 흐름을 초기화하고 0.1초 대기 → (15,1000) 클릭 → 0.1초 대기 → PageUp → 0.5초 대기 후 관내예약 시작부터 재시도. 예약 완료 표시/목록 상태는 초기화하지 않음.")
+    lines.append("- 자동 예약목록 날짜 클릭: 5주 달력은 날짜 클릭 전 마우스를 달력 밖에 두고 픽셀만 감지. 흰색이면 클릭, 흰색이 아니면 예약을 클릭 없이 건너뛰고 다음 항목으로 진행. 6주 달력은 기존 동작 유지.")
     lines.append("")
     lines.append("3) 시간 단계")
     lines.append(f"- 시간창 열림 마커: {format_points(TIME_WINDOW_MARKERS)}")
@@ -5524,13 +5623,13 @@ def build_process_coordinate_summary_text():
     lines.append("- 결제 버튼: (530,895)")
     lines.append("- 대기 모드 닫기(X): (682,125)")
     lines.append("- 완료 후 포커스 복귀: (807,247)")
-    lines.append("- 이미예약 팝업 확인 버튼(수동/자동 공통): (665,207), RGB=(39,35,32) 감지")
+    lines.append(f"- 이미예약 팝업 확인 버튼(수동/자동 공통): {ALREADY_RESERVED_POPUP_POSITION}, RGB={ALREADY_RESERVED_POPUP_COLOR} 감지")
     lines.append("")
     lines.append("ESC: 짧게 전체 일시정지/재개, 0.5초 이상 전체 취소")
     lines.append("")
     lines.append("8) 자동(F2) 보조 좌표")
     lines.append(f"- 수동 시작/반복: 첫 클릭 전후 {MANUAL_ERROR_POPUP_POSITION}의 RGB={MANUAL_ERROR_POPUP_COLOR} 감지 → 0.1초 대기 → 같은 좌표 클릭 → 0.1초 → 재클릭 → 0.1초")
-    lines.append(f"- 수동 파란색 팝업: {MANUAL_ERROR_POPUP_POSITION} RGB={AUTO_START_RETRY_BLUE_COLOR} 감지 시 현재 예약 중단 → 1초 → 같은 좌표 클릭 → 1초 → 재감지 → 1초 → 색상이 남아 있으면 재클릭 후 1초 → (900,990) 클릭·1초·PageUp·1초를 두 번 실행 → 완료 표시 유지 후 미완료 예약을 번호 오름차순으로 재시작. 로딩 타임아웃 복구와 별도")
+    lines.append(f"- 수동 파란색 팝업: {MANUAL_ERROR_POPUP_POSITION} RGB={AUTO_START_RETRY_BLUE_COLOR} 감지 시 현재 예약 중단 → 1초 → 같은 좌표 클릭 → 1초 → 재감지 → 1초 → 색상이 남아 있으면 재클릭 후 1초 → (15,1000) 클릭·1초·PageUp·1초를 두 번 실행 → 완료 표시 유지 후 미완료 예약을 번호 오름차순으로 재시작. 로딩 타임아웃 복구와 별도")
     lines.append(f"- 수동 예약 목록: 성공/예약 불가 처리 후 다음 예약 전 {MANUAL_RESERVATION_WAIT_BASE_SEC:.1f}초 ± {MANUAL_RESERVATION_WAIT_JITTER_SEC:.1f}초 무작위 추가 대기 (기존 유지)")
     lines.append(f"- 예약목록 반복: 관내예약 클릭 회차마다 UI에 설정한 {list_repeat_count_var.get()}회 그대로 반복 (목록 간 별도 대기 없음)")
     lines.append(f"- 수동모드 관내예약 클릭 반복: 기준 {reservation_click_repeat_count_var.get()}회 ± {RESERVATION_START_CLICK_REPEAT_COUNT_JITTER}회 무작위 반복 (최소 1회). 클릭 회차 사이 {RESERVATION_START_CLICK_REPEAT_WAIT_BASE_SEC:.1f}초 ± {RESERVATION_START_CLICK_REPEAT_WAIT_JITTER_SEC:.1f}초 대기, 전체 반복 완료 후 {RESERVATION_START_CLICK_REPEAT_BATCH_WAIT_BASE_SEC:.1f}초 ± {RESERVATION_START_CLICK_REPEAT_BATCH_WAIT_JITTER_SEC:.1f}초 대기. 자동모드에서는 관내예약 클릭 반복 횟수를 적용하지 않고 예약리스트 반복횟수만 적용")
@@ -5539,9 +5638,9 @@ def build_process_coordinate_summary_text():
     lines.append(f"- 팝업 별도 로그: {POPUP_LOG_DIR}의 popup_YYYYMMDD.log에 UTF-8로 누적 저장. 복구 후 재시작 클릭 완료 시 최근 2분·최대 300건의 시작 흐름/실패 원인과 복구 기록을 함께 저장. 달력 OCR 문자열·소요시간, 클릭/PageUp 전후 창 제목·클래스·PID·핸들, 파란색 재감지 RGB·대기시간 기록. 복구 실패는 파일에 저장하지 않음.")
     lines.append("- 진단 스크린샷: 최근 3시간 보관. 실행 시 및 실행 중 10분마다 진단 폴더의 프로그램 생성 PNG만 수정시각 기준으로 정리 (로그/기타 파일/하위 폴더 제외).")
     lines.append(f"- 수동 정체 복구: 달력 연·월 확인 실패 또는 로딩 제한시간 초과가 같은 단계에서 {MANUAL_STALL_FAILURE_LIMIT}회 연속 발생하거나 예약 내부 단계가 진행 없이 {MANUAL_STALL_FAILURE_LIMIT}회 반복되면 완료 표시 유지 → {MANUAL_STALL_BEFORE_PAGE_UP_DELAY_SEC:.1f}초 대기 → PageUp → {MANUAL_START_RETRY_AFTER_PAGE_UP_DELAY_SEC:.1f}초 대기 → PageUp → {MANUAL_START_RETRY_AFTER_PAGE_UP_DELAY_SEC:.1f}초 대기 → 미완료 예약을 번호 오름차순으로 재시작. 정상적인 다음 예약 이동은 정체로 세지 않음.")
-    lines.append(f"- 수동 개발도구 팝업: (579,705), RGB=(240,248,255) 감지 → {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → 현재 예약 작업 중단 및 {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → 팝업 클릭 → {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → 팝업 좌표 재감지 후 {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → 감지 시에만 팝업 재클릭 후 {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → (900,990) 클릭 후 {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → PageUp 후 {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → 완료 표시 유지 후 미완료 예약을 번호 오름차순으로 재실행")
+    lines.append(f"- 수동 개발도구 팝업: (579,705), RGB=(240,248,255) 감지 → {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → 현재 예약 작업 중단 및 {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → 팝업 클릭 → {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → 팝업 좌표 재감지 후 {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → 감지 시에만 팝업 재클릭 후 {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → (15,1000) 클릭 후 {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → PageUp 후 {MANUAL_DEV_POPUP_RECOVERY_DELAY_SEC:.1f}초 대기 → 완료 표시 유지 후 미완료 예약을 번호 오름차순으로 재실행")
     lines.append("- 수동 예약 항목 시작 전 및 날짜 클릭 직전(첫 날짜/재클릭 포함) 팝업 검사: 모든 팝업 복구 후 완료 항목의 연두색 표시 유지, 미완료 항목만 번호 오름차순으로 재시작. 다음 반복 회차에도 완료 항목 제외.")
-    lines.append("- 수동 날짜 클릭: 마우스를 달력 밖 (900,990)으로 이동(클릭 없음) 후 0.1초 대기해 강조색 해제. 날짜 좌표는 마우스 이동 없이 픽셀만 감지하며 RGB=(255,255,255) 정확히 일치할 때 클릭. 미일치 시 시간창 확인·예약 실행·완료 표시 없이 다음 예약으로 진행. 첫 날짜와 재클릭에도 동일 적용.")
+    lines.append("- 수동 날짜 클릭: 마우스를 달력 밖 (15,1000)으로 이동(클릭 없음) 후 0.1초 대기해 강조색 해제. 날짜 좌표는 마우스 이동 없이 픽셀만 감지하며 RGB=(255,255,255) 정확히 일치할 때 클릭. 미일치 시 시간창 확인·예약 실행·완료 표시 없이 다음 예약으로 진행. 첫 날짜와 재클릭에도 동일 적용.")
     lines.append(f"- 수동 시작 전 팝업: 닫힘을 최대 {MANUAL_START_POPUP_CLOSE_TIMEOUT_SEC:.1f}초 확인, 미확인 시 첫 클릭 없이 해당 실행 중단")
     lines.append("- 자동 실행 준비 클릭: (235,325) [엔터 기록]")
     lines.append(f"- 자동 실행 로딩 확인: 클릭 직후 ({AUTO_START_LOADING_CHECK_X},{AUTO_START_LOADING_CHECK_Y}) RGB={AUTO_START_LOADING_COLOR} 허용오차 ±{AUTO_START_LOADING_COLOR_TOL} 적용, 출현 후 사라지면 즉시 완료, 대기 간격 {AUTO_START_LOADING_POLL_SEC:.3f}초, 시작/완료 합산 제한 {AUTO_START_LOADING_TIMEOUT_SEC:.1f}초, 미감지 시 재클릭하지 않고 달력 목표 월 확인으로 계속 진행")
