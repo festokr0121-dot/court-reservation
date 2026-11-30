@@ -2630,7 +2630,7 @@ def detect_already_reserved_strong():
 def detect_already_reserved():
     x, y = 665, 207
     r, g, b = fast_pixel_strong(x, y)
-    return (r, g, b) == (39, 35, 32)
+    return (r, g, b) == (11, 87, 208)
 
 def detect_full_agree_popup():
     # 전체동의 팝업 기준색: 주황색 (#F85E13)
