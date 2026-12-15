@@ -1195,17 +1195,38 @@ def close_popup_with_esc(method="keyboard"):
         time.sleep(POPUP_ESC_INTERVAL_SEC)
     return True
 
-def cancel_time_selection_with_fallback():
-    """Cancel the time window with ESC and verify it closed before continuing."""
+def cancel_time_selection_with_fallback(window_stage="time"):
+    """Cancel a reservation popup with ESC and verify that specific popup closed."""
+    close_checks = {
+        "time": (wait_for_time_window_close, TIME_WINDOW_CLOSE_TIMEOUT_SEC),
+        "court": (wait_for_court_window_close, COURT_WINDOW_CLOSE_TIMEOUT_SEC),
+        "usage": (wait_for_usage_window_close, USAGE_WINDOW_CLOSE_TIMEOUT_SEC),
+        "people": (wait_for_people_window_close, PEOPLE_NEXT_STEP_MARKER_TIMEOUT_SEC),
+        "payment": (wait_for_payment_window_close, PAYMENT_WINDOW_CLOSE_TIMEOUT_SEC),
+    }
+    if window_stage not in close_checks:
+        raise ValueError(f"Unknown reservation window stage: {window_stage!r}")
+
+    close_check, timeout = close_checks[window_stage]
     for attempt in range(TIME_WINDOW_CANCEL_MAX_ATTEMPTS):
         if not close_popup_with_esc():
             return False
-        if wait_for_time_window_close(timeout=TIME_WINDOW_CLOSE_TIMEOUT_SEC):
+        if close_check(timeout=timeout):
+            print(
+                f"[WINDOW-CANCEL] stage={window_stage} "
+                f"closed attempt={attempt + 1}/{TIME_WINDOW_CANCEL_MAX_ATTEMPTS}"
+            )
             return True
         if attempt < TIME_WINDOW_CANCEL_MAX_ATTEMPTS - 1:
-            print("[TIME-CANCEL] 시간창 닫힘 미확인 - ESC 취소 재시도")
+            print(
+                f"[WINDOW-CANCEL] stage={window_stage} 닫힘 미확인 "
+                f"- ESC 취소 재시도 {attempt + 2}/{TIME_WINDOW_CANCEL_MAX_ATTEMPTS}"
+            )
 
-    print("[TIME-CANCEL-FAIL] 시간창이 닫히지 않아 마우스 입력 없이 예약 실행을 중단합니다")
+    print(
+        f"[WINDOW-CANCEL-FAIL] stage={window_stage} 창 닫힘이 확인되지 않아 "
+        "마우스 입력 없이 예약 실행을 중단합니다"
+    )
     return False
 
 TIME_WINDOW_CLOSE_BUTTON_X = 681
@@ -2793,8 +2814,11 @@ def run_reservation(res, time_window_confirmed=False):
             f"[WINDOW-OPEN-FAIL] stage={stage_name} "
             "marker_checks=3 ocr_checks=1 → ESC 정리 후 다음 예약"
         )
-        if not cancel_time_selection_with_fallback():
-            return "STOP"
+        if not cancel_time_selection_with_fallback(window_stage=stage_name):
+            print(
+                f"[WINDOW-CANCEL-UNCONFIRMED] stage={stage_name} "
+                "2회 정리 확인 실패 - 현재 예약을 건너뛰고 다음 예약으로 진행합니다"
+            )
         return NEXT_RESERVATION_AFTER_ESC
 
     if not run_reservation_light_check():
@@ -2930,7 +2954,12 @@ def run_reservation(res, time_window_confirmed=False):
                 )
                 print(f"[FAIL] {target_court}번 코트 선택 색상 2회 클릭 후 미감지 - 다음 예약")
                 mark_stage("court", False)
-                cancel_time_selection_with_fallback()
+                if not cancel_time_selection_with_fallback(window_stage="court"):
+                    print(
+                        "[WINDOW-CANCEL-UNCONFIRMED] stage=court "
+                        "2회 정리 확인 실패 - 현재 예약을 건너뛰고 다음 예약으로 진행합니다"
+                    )
+                    return NEXT_RESERVATION_AFTER_ESC
                 return "NEXT_RESERVATION"
             if COURT_AFTER_SELECT_DELAY_SEC > 0:
                 if not safe_sleep(COURT_AFTER_SELECT_DELAY_SEC):
@@ -3146,7 +3175,12 @@ def run_reservation(res, time_window_confirmed=False):
                     if emergency_stop:
                         return "STOP"
                     mark_stage("payment", False)
-                    cancel_time_selection_with_fallback()
+                    if not cancel_time_selection_with_fallback(window_stage="payment"):
+                        print(
+                            "[WINDOW-CANCEL-UNCONFIRMED] stage=payment "
+                            "2회 정리 확인 실패 - 현재 예약을 건너뛰고 다음 예약으로 진행합니다"
+                        )
+                        return NEXT_RESERVATION_AFTER_ESC
                     return "NEXT_RESERVATION"
                 safe_click(682, 125)
                 if not wait_for_payment_window_close(timeout=PAYMENT_WINDOW_CLOSE_TIMEOUT_SEC):
@@ -3165,7 +3199,12 @@ def run_reservation(res, time_window_confirmed=False):
                 if emergency_stop:
                     return "STOP"
                 mark_stage("payment", False)
-                cancel_time_selection_with_fallback()
+                if not cancel_time_selection_with_fallback(window_stage="payment"):
+                    print(
+                        "[WINDOW-CANCEL-UNCONFIRMED] stage=payment "
+                        "2회 정리 확인 실패 - 현재 예약을 건너뛰고 다음 예약으로 진행합니다"
+                    )
+                    return NEXT_RESERVATION_AFTER_ESC
                 return "NEXT_RESERVATION"
             payment_transition_log = WhiteTransitionLogger(
                 "payment", PAYMENT_WINDOW_MARKERS
