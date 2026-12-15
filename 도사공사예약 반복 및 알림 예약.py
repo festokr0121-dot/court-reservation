@@ -1570,30 +1570,50 @@ def close_stage_window_by_x(stage):
 
 
 def close_stage_window_with_fallback(stage="time"):
-    """ESC twice; if the window stays open, click each open stage window's X button."""
-    if not close_popup_with_esc():
-        return False
-    if _stage_windows_closed(stage):
-        print(f"[WINDOW-CLOSE] stage={stage} ESC로 닫힘 확인 → 다음 예약")
-        return True
-    if emergency_stop:
-        return False
-
-    print(f"[WINDOW-CLOSE] stage={stage} ESC로 닫힘 미확인 → 단계별 X 버튼 클릭")
-    order = (stage,) + tuple(s for s in STAGE_WINDOW_CLOSE_CHECK_ORDER if s != stage)
-    for open_stage in order:
+    """Retry the full ESC/X cleanup sequence once when the first pass fails."""
+    for cleanup_attempt in range(1, 3):
+        if not close_popup_with_esc():
+            return False
+        if _stage_windows_closed(stage):
+            print(
+                f"[WINDOW-CLOSE] stage={stage} cleanup_attempt={cleanup_attempt} "
+                "ESC로 닫힘 확인"
+            )
+            return True
         if emergency_stop:
             return False
-        detect_open, _ = _stage_window_functions(open_stage)
-        if detect_open():
-            close_stage_window_by_x(open_stage)
 
-    if _stage_windows_closed(stage):
-        print(f"[WINDOW-CLOSE] stage={stage} X 버튼으로 닫힘 확인 → 다음 예약")
-        return True
+        print(
+            f"[WINDOW-CLOSE] stage={stage} cleanup_attempt={cleanup_attempt} "
+            "ESC로 닫힘 미확인 → 단계별 X 버튼 클릭"
+        )
+        order = (stage,) + tuple(
+            s for s in STAGE_WINDOW_CLOSE_CHECK_ORDER if s != stage
+        )
+        for open_stage in order:
+            if emergency_stop:
+                return False
+            detect_open, _ = _stage_window_functions(open_stage)
+            if detect_open():
+                close_stage_window_by_x(open_stage)
+
+        if _stage_windows_closed(stage):
+            print(
+                f"[WINDOW-CLOSE] stage={stage} cleanup_attempt={cleanup_attempt} "
+                "X 버튼으로 닫힘 확인"
+            )
+            return True
+        if emergency_stop:
+            return False
+        if cleanup_attempt < 2:
+            print(
+                f"[WINDOW-CLOSE-RETRY] stage={stage} "
+                "ESC/X 정리 실패 → 정리 절차 전체 재시도"
+            )
+
     print(
-        f"[WINDOW-CLOSE-FAIL] stage={stage} ESC/X 모두 닫힘 미확인 "
-        f"time_markers=[{get_time_marker_debug()}] - 다음 예약 클릭 없이 중단합니다"
+        f"[WINDOW-CLOSE-FAIL] stage={stage} ESC/X 정리 2회 모두 실패 "
+        f"time_markers=[{get_time_marker_debug()}] - 다음 예약으로 진행"
     )
     return False
 
@@ -1620,7 +1640,7 @@ def close_time_window_by_click_and_continue():
             f"markers=[{get_time_marker_debug()}] - 닫기 재클릭"
         )
 
-    print("[TIME-CLOSE-FAIL] 시간창이 닫히지 않아 다음 예약 클릭 없이 중단합니다")
+    print("[TIME-CLOSE-FAIL] 시간창 닫힘 미확인 - 호출 흐름에 따라 다음 예약으로 진행합니다")
     return False
 
 
@@ -1640,7 +1660,7 @@ def cancel_time_window_by_coordinates_and_continue():
             f"coord=({x},{y}) markers=[{get_time_marker_debug()}]"
         )
 
-    print("[TIME-CANCEL-COORD-FAIL] 취소 좌표 모두 실패 - 다음 예약 클릭 없이 중단합니다")
+    print("[TIME-CANCEL-COORD-FAIL] 취소 좌표 모두 실패 - 호출 흐름에 따라 다음 예약으로 진행합니다")
     return False
 
 
@@ -3245,7 +3265,12 @@ def run_reservation(res, time_window_confirmed=False, monitor_manual_stall=False
             "→ ESC/X 정리 후 다음 예약 (확인 횟수는 위 window/LATE-OPEN 로그 참고)"
         )
         if not cancel_time_selection_with_fallback(stage_name):
-            return "STOP"
+            if emergency_stop:
+                return "STOP"
+            print(
+                f"[WINDOW-OPEN-FAIL] stage={stage_name} "
+                "정리 재시도까지 실패 - 다음 예약으로 진행"
+            )
         return NEXT_RESERVATION_AFTER_ESC
 
     if not run_reservation_light_check():
@@ -3274,7 +3299,9 @@ def run_reservation(res, time_window_confirmed=False, monitor_manual_stall=False
             print("⚠ 이미 예약됨 팝업 감지 → 다음 예약으로 이동")
             if state == STATE_TIME:
                 if not cancel_time_window_and_continue():
-                    return "STOP"
+                    if emergency_stop:
+                        return "STOP"
+                    print("[ALREADY-RESERVED] 시간창 정리 재시도까지 실패 - 다음 예약으로 진행")
                 return NEXT_RESERVATION_AFTER_ESC
             safe_click(665, 207)
             close_popup_with_esc()
@@ -3301,7 +3328,9 @@ def run_reservation(res, time_window_confirmed=False, monitor_manual_stall=False
                 )
                 mark_stage("time", False)
                 if not cancel_time_window_and_continue():
-                    return "STOP"
+                    if emergency_stop:
+                        return "STOP"
+                    print("[TIME-WINDOW-FAIL] 시간창 정리 재시도까지 실패 - 다음 예약으로 진행")
                 if f2_mode_var.get() == "manual":
                     if not safe_click(15, 1000, action="시간창 미오픈 후 예약화면 포커스"):
                         return "STOP"
@@ -3315,7 +3344,9 @@ def run_reservation(res, time_window_confirmed=False, monitor_manual_stall=False
                 log_time_detection_debug(res["time"])
                 mark_stage("time", False)
                 if not cancel_time_window_by_coordinates_and_continue():
-                    return "STOP"
+                    if emergency_stop:
+                        return "STOP"
+                    print("[TIME-SLOT-FAIL] 시간창 정리 재시도까지 실패 - 다음 예약으로 진행")
                 return NEXT_RESERVATION_AFTER_ESC
 
             tx, ty = selected_pos
@@ -3329,7 +3360,9 @@ def run_reservation(res, time_window_confirmed=False, monitor_manual_stall=False
                 print(f"[FAIL] {res['time']} 시간 클릭 전/선택 색상 미감지 - 시간창 닫기 클릭 후 다음 예약")
                 mark_stage("time", False)
                 if not close_time_window_by_click_and_continue():
-                    return "STOP"
+                    if emergency_stop:
+                        return "STOP"
+                    print("[TIME-SELECT-FAIL] 시간창 정리 재시도까지 실패 - 다음 예약으로 진행")
                 return NEXT_RESERVATION_AFTER_ESC
             if selected_source == "backup":
                 if not safe_sleep(0.2):
@@ -3355,7 +3388,9 @@ def run_reservation(res, time_window_confirmed=False, monitor_manual_stall=False
                 print(f"[TIME-DEBUG] markers=[{get_time_marker_debug()}]")
                 mark_stage("time", False)
                 if not cancel_time_window_and_continue():
-                    return "STOP"
+                    if emergency_stop:
+                        return "STOP"
+                    print("[TIME-TRANSITION-FAIL] 시간창 정리 재시도까지 실패 - 다음 예약으로 진행")
                 return NEXT_RESERVATION_AFTER_ESC
             if not wait_for_court_window_open(timeout=COURT_WINDOW_OPEN_TIMEOUT_SEC):
                 mark_stage("court", False)
@@ -4789,8 +4824,24 @@ def start_on_enter(
                 f"result={'PASS' if cleanup_succeeded else 'FAIL'}"
             )
             if not cleanup_succeeded:
-                stop_all_automation("❌ 시간창 정리/닫힘 확인 실패 - 자동 시작 중단")
-                return
+                if emergency_stop:
+                    return
+                record_stage_outcome("time", False)
+                if len(items) <= 1:
+                    status.set(
+                        "⚠ 시간창 정리 2회 실패 - 다음 예약 항목이 없어 시작 종료"
+                    )
+                    return
+                skipped_id = tree.item(items[0])["values"][0]
+                items = items[1:]
+                status.set(
+                    f"⚠ {skipped_id}번 예약창 정리 2회 실패 - 다음 예약으로 진행"
+                )
+                print(
+                    f"[AUTO-START] cleanup_failed_after_retry=True "
+                    f"skipped_id={skipped_id} next_id={tree.item(items[0])['values'][0]}"
+                )
+                break
 
             if not send_pageup_to_reservation_window("auto-time-window-retry"):
                 stop_all_automation("❌ 예약 브라우저 포커스 실패 - PageUp 중단")
@@ -5163,9 +5214,14 @@ def run_reservation_items(
             if result in ("NEXT_RESERVATION", NEXT_RESERVATION_AFTER_ESC):
                 if result == "NEXT_RESERVATION" and index < len(items) - 1:
                     if not reset_after_reservation():
-                        status.set("❌ 예약창 정리 실패 - 마우스 입력 없이 자동 실행 중지")
-                        print_run_summary_once("run_reservation_items_end")
-                        return
+                        if emergency_stop:
+                            print_run_summary_once("run_reservation_items_end")
+                            return
+                        status.set("⚠ 예약창 정리 재시도까지 실패 - 다음 예약으로 진행")
+                        print(
+                            f"[NEXT-RESERVATION] id={res['id']} "
+                            "cleanup_failed_after_retry=True next=continue"
+                        )
                 elif (
                     result == NEXT_RESERVATION_AFTER_ESC
                     and index < len(items) - 1
@@ -5192,9 +5248,14 @@ def run_reservation_items(
 
             if index < len(items) - 1:
                 if not reset_after_reservation():
-                    status.set("❌ 예약창 정리 실패 - 마우스 입력 없이 자동 실행 중지")
-                    print_run_summary_once("run_reservation_items_end")
-                    return
+                    if emergency_stop:
+                        print_run_summary_once("run_reservation_items_end")
+                        return
+                    status.set("⚠ 예약창 정리 재시도까지 실패 - 다음 예약으로 진행")
+                    print(
+                        f"[NEXT-RESERVATION] id={res['id']} "
+                        "cleanup_failed_after_retry=True next=continue"
+                    )
             wait_before_next_manual_reservation = True
 
         if (
@@ -5203,9 +5264,14 @@ def run_reservation_items(
             and not round_ended_after_esc
         ):
             if not reset_after_reservation():
-                status.set("❌ 예약창 정리 실패 - 마우스 입력 없이 자동 실행 중지")
-                print_run_summary_once("run_reservation_items_end")
-                return
+                if emergency_stop:
+                    print_run_summary_once("run_reservation_items_end")
+                    return
+                status.set("⚠ 예약창 정리 재시도까지 실패 - 다음 반복으로 진행")
+                print(
+                    f"[NEXT-RESERVATION] round={round_idx + 1} "
+                    "cleanup_failed_after_retry=True next=continue-round"
+                )
             wait_before_next_manual_reservation = False
 
     print_run_summary_once("run_reservation_items_end")
@@ -6718,9 +6784,14 @@ def run_auto_repeat_once():
             status.set(f"{res['id']}번 예약 불가 → 다음으로 이동")
             root.update_idletasks()
             if result == "NEXT_RESERVATION" and not reset_after_reservation():
-                status.set("❌ 예약창 정리 실패 - 마우스 입력 없이 자동 실행 중지")
-                print_run_summary_once("run_auto_repeat_once_end")
-                return
+                if emergency_stop:
+                    print_run_summary_once("run_auto_repeat_once_end")
+                    return
+                status.set("⚠ 예약창 정리 재시도까지 실패 - 다음 예약으로 진행")
+                print(
+                    f"[AUTO-NEXT-RESERVATION] id={res['id']} "
+                    "cleanup_failed_after_retry=True next=continue"
+                )
             if (
                 result == NEXT_RESERVATION_AFTER_ESC
                 and not wait_for_next_reservation_transition()
@@ -6734,9 +6805,14 @@ def run_auto_repeat_once():
 
         tree.item(item, tags=("done",))
         if not reset_after_reservation():
-            status.set("❌ 예약창 정리 실패 - 마우스 입력 없이 자동 실행 중지")
-            print_run_summary_once("run_auto_repeat_once_end")
-            return
+            if emergency_stop:
+                print_run_summary_once("run_auto_repeat_once_end")
+                return
+            status.set("⚠ 예약창 정리 재시도까지 실패 - 다음 예약으로 진행")
+            print(
+                f"[AUTO-NEXT-RESERVATION] id={res['id']} "
+                "cleanup_failed_after_retry=True next=continue"
+            )
 
     if emergency_stop:
         stop_all_automation("⛔ ESC로 전체 실행 취소됨")
