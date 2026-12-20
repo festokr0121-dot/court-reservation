@@ -1,4 +1,5 @@
 import ctypes, sys
+import calendar
 import datetime
 import time
 import os
@@ -1252,9 +1253,14 @@ def close_time_window_by_click_and_continue():
 def cancel_time_window_by_coordinates_and_continue():
     """Try the primary and backup cancel coordinates, verifying the window closes."""
     for attempt, (x, y) in enumerate(TIME_WINDOW_CANCEL_COORDINATES, start=1):
+        if emergency_stop:
+            return False
         if not safe_click(x, y):
             return False
-        if wait_for_time_window_close(timeout=TIME_WINDOW_CLOSE_TIMEOUT_SEC):
+        closed = wait_for_time_window_close(timeout=TIME_WINDOW_CLOSE_TIMEOUT_SEC)
+        if emergency_stop:
+            return False
+        if closed:
             print(
                 f"[TIME-CANCEL-COORD] 취소 좌표 클릭 성공 attempt={attempt} "
                 f"coord=({x},{y}) → 다음 예약"
@@ -1336,6 +1342,14 @@ SEASONAL_TIME_POSITIONS = {
         "18:00": (313, 672),
         "20:00": (485, 668),
     },
+}
+
+SUMMER_SHORT_TIME_POSITIONS = {
+    "08:00": (270, 543),
+    "10:00": (440, 543),
+    "12:00": (604, 541),
+    "14:00": (263, 642),
+    "16:00": (436, 641),
 }
 
 
@@ -1573,6 +1587,7 @@ def find_available_court(start_court):
 # ============================
 CALENDAR_WEEKDAY_X = (100, 232, 364, 496, 628, 760, 892)
 CALENDAR_WEEK_ROW_Y = {
+    4: (405, 525, 645, 765),
     5: (285, 405, 525, 645, 765),
     6: (165, 285, 405, 525, 645, 765),
 }
@@ -1581,14 +1596,9 @@ def calendar_date_cell(year, month, day):
     """Return (visible week count, row, Sunday-based weekday) for a valid date."""
     first_day = datetime.date(year, month, 1)
     target_day = datetime.date(year, month, day)
-    if month == 12:
-        next_month = datetime.date(year + 1, 1, 1)
-    else:
-        next_month = datetime.date(year, month + 1, 1)
-    days_in_month = (next_month - first_day).days
+    days_in_month = calendar.monthrange(year, month)[1]
     first_weekday = (first_day.weekday() + 1) % 7
-    needed_rows = (first_weekday + days_in_month + 6) // 7
-    week_count = 6 if needed_rows == 6 else 5
+    week_count = (first_weekday + days_in_month + 6) // 7
     weekday = (target_day.weekday() + 1) % 7
     row = (day + first_weekday - 1) // 7
     return week_count, row, weekday
@@ -2750,24 +2760,22 @@ def wait_payment_result(timeout=2.0, transition_log=None):
     return "UNKNOWN"
 
 
-def detect_time_slot_position(target_time, date_value):
-    """Detect availability at the coordinate belonging to the reservation date's season."""
-    season = season_for_date(date_value)
-    selected_pos = seasonal_time_position(date_value, target_time)
-    if selected_pos is None:
-        print(
-            f"[TIME-SEASON-MISMATCH] date={date_value} season={season} "
-            f"time={target_time} allowed={SEASON_TIME_OPTIONS[season]}"
-        )
-        return None, None
-
+def classify_time_slot(position, label, date_value, target_time):
+    """Classify a slot as available, unavailable, or unknown."""
     fast_mode = IMMEDIATE_ADVANCE_AFTER_OPEN
     sample_count = 1 if fast_mode else 2
-    required = 1
-    tx, ty = selected_pos
+    tx, ty = position
+    r, g, b = fast_pixel_strong(tx, ty)
+    if color_close(r, g, b, (204, 204, 204), tol=12):
+        log_color_detection(
+            label, False, coords=position, rgb=(r, g, b),
+            target=(204, 204, 204),
+            detail=f"date={date_value} time={target_time} classification=unavailable",
+        )
+        return "unavailable"
     matched, hits, total, sample = temporal_color_confirm_details(
         sample_count=sample_count,
-        required=required,
+        required=1,
         interval=0.0,
         x=tx,
         y=ty,
@@ -2783,15 +2791,45 @@ def detect_time_slot_position(target_time, date_value):
     )
     r, g, b = fast_pixel_strong(tx, ty)
     log_color_detection(
-        "time-slot-seasonal", matched, coords=(tx, ty), rgb=(r, g, b),
+        label, matched, coords=position, rgb=(r, g, b),
         target=TIME_AVAILABLE_COLORS,
         detail=(
-            f"date={date_value} season={season} time={target_time} "
+            f"date={date_value} time={target_time} "
             f"hits={hits}/{total} sample={sample}/{sample_count} "
             f"mode={'fast' if fast_mode else 'safe'}"
         ),
     )
-    return (selected_pos, "seasonal") if matched else (None, None)
+    return "available" if matched else "unknown"
+
+
+def detect_time_slot_position(target_time, date_value):
+    """Select the date's normal slot, or its summer-only same-time backup."""
+    season = season_for_date(date_value)
+    selected_pos = seasonal_time_position(date_value, target_time)
+    if selected_pos is None:
+        print(
+            f"[TIME-SEASON-MISMATCH] date={date_value} season={season} "
+            f"time={target_time} allowed={SEASON_TIME_OPTIONS[season]}"
+        )
+        return None, None
+
+    classification = classify_time_slot(
+        selected_pos, "time-slot-seasonal", date_value, target_time
+    )
+    if emergency_stop:
+        return None, None
+    if classification == "available":
+        return selected_pos, "seasonal"
+    if classification == "unavailable" or season != "summer":
+        return None, None
+
+    backup_pos = SUMMER_SHORT_TIME_POSITIONS.get(str(target_time))
+    if backup_pos is None:
+        print(f"[TIME-BACKUP-MISSING] date={date_value} time={target_time}")
+        return None, None
+    if classify_time_slot(backup_pos, "time-slot-backup", date_value, target_time) == "available":
+        return backup_pos, "backup"
+    return None, None
 
 def confirm_time_slot_before_click(x, y):
     """Require the actual click point to match an available color in both samples."""
@@ -2837,6 +2875,13 @@ def run_reservation(res, time_window_confirmed=False):
         record_stage_outcome(stage_name, ok)
         stage_recorded.add(stage_name)
 
+    def stop_for_unconfirmed_window():
+        global emergency_stop
+        emergency_stop = True
+        status.set("❌ 창 상태 확인 실패 - 예약 실행 중단")
+        print("[WINDOW-UNCONFIRMED] 추가 화면 입력 없이 예약 실행 중단")
+        return "STOP"
+
     def close_failed_window_and_skip(stage_name):
         print(
             f"[WINDOW-OPEN-FAIL] stage={stage_name} "
@@ -2864,7 +2909,7 @@ def run_reservation(res, time_window_confirmed=False):
             print("⚠ 이미 예약됨 팝업 감지 → 다음 예약으로 이동")
             if state == STATE_TIME:
                 if not cancel_time_window_and_continue():
-                    return "STOP"
+                    return stop_for_unconfirmed_window()
                 return NEXT_RESERVATION_AFTER_ESC
             safe_click(665, 207)
             close_popup_with_esc()
@@ -2891,23 +2936,25 @@ def run_reservation(res, time_window_confirmed=False):
                 )
                 mark_stage("time", False)
                 if not cancel_time_window_and_continue():
-                    return "STOP"
+                    return stop_for_unconfirmed_window()
                 return NEXT_RESERVATION_AFTER_ESC
 
             selected_pos, selected_source = detect_time_slot_position(
                 res["time"], res["date"]
             )
 
+            if emergency_stop:
+                return "STOP"
             if selected_pos is None:
                 print("❌ 해당 계절의 시간칸 예약가능 색상 미감지 → 취소 좌표 클릭 후 다음 예약")
                 log_time_detection_debug(res["time"], res["date"])
                 mark_stage("time", False)
                 if not cancel_time_window_by_coordinates_and_continue():
-                    return "STOP"
+                    return stop_for_unconfirmed_window()
                 return NEXT_RESERVATION_AFTER_ESC
 
             tx, ty = selected_pos
-            before_click = None if IMMEDIATE_ADVANCE_AFTER_OPEN else (
+            before_click = None if IMMEDIATE_ADVANCE_AFTER_OPEN and selected_source == "seasonal" else (
                 lambda: confirm_time_slot_before_click(tx, ty)
             )
             if not click_and_confirm_selection(
@@ -2917,13 +2964,14 @@ def run_reservation(res, time_window_confirmed=False):
             ):
                 if emergency_stop:
                     return "STOP"
-                print(f"[FAIL] {res['time']} 시간 클릭 전/선택 색상 미감지 - 시간창 닫기 클릭 후 다음 예약")
+                print(f"[FAIL] {res['time']} 시간 클릭 전/선택 색상 미감지 - 시간창 취소 후 다음 예약")
                 mark_stage("time", False)
-                if not close_time_window_by_click_and_continue():
-                    return "STOP"
+                if not cancel_time_window_by_coordinates_and_continue():
+                    return stop_for_unconfirmed_window()
                 return NEXT_RESERVATION_AFTER_ESC
+            next_y = 760 if selected_source == "backup" else 810
             time_click = lambda after_click: safe_click(
-                520, 810, after_click=after_click
+                520, next_y, after_click=after_click
             )
             if not click_and_wait_for_window_transition(
                 stage="time",
@@ -2939,11 +2987,20 @@ def run_reservation(res, time_window_confirmed=False):
                 print(f"[TIME-DEBUG] markers=[{get_time_marker_debug()}]")
                 mark_stage("time", False)
                 if not cancel_time_window_and_continue():
-                    return "STOP"
+                    return stop_for_unconfirmed_window()
                 return NEXT_RESERVATION_AFTER_ESC
+            if emergency_stop:
+                return "STOP"
+            if not wait_for_time_window_close(timeout=TIME_WINDOW_CLOSE_TIMEOUT_SEC):
+                print("❌ 시간창 닫힘 미확인 - 추가 클릭 없이 예약 중단")
+                mark_stage("time", False)
+                return stop_for_unconfirmed_window()
+            if emergency_stop:
+                return "STOP"
             if not wait_for_court_window_open(timeout=COURT_WINDOW_OPEN_TIMEOUT_SEC):
                 mark_stage("court", False)
-                return close_failed_window_and_skip("court")
+                print("❌ 코트창 열림 미확인 - 추가 클릭 없이 예약 중단")
+                return stop_for_unconfirmed_window()
 
             mark_stage("time", True)
 
@@ -4615,6 +4672,7 @@ def build_process_coordinate_summary_text():
     lines.append(f"- F5 전 대기: {REFRESH_PRE_F5_DELAY_SEC:.2f}초")
     lines.append("")
     lines.append("2) 달력 단계")
+    lines.append(f"- 4주 달력 행 좌표: {CALENDAR_WEEK_ROW_Y[4]}")
     lines.append(f"- 5주 달력 행 좌표: {CALENDAR_WEEK_ROW_Y[5]}")
     lines.append(f"- 6주 달력 행 좌표: {CALENDAR_WEEK_ROW_Y[6]}")
     lines.append(f"- 달력 열 좌표(일~토): {CALENDAR_WEEKDAY_X}")
@@ -4629,7 +4687,8 @@ def build_process_coordinate_summary_text():
         f"최대 {WINDOW_OPEN_MARKER_MAX_WAIT_SEC:.2f}초, 이후 OCR 1회"
     )
     lines.append("- 시간칸 클릭 조건: 클릭 좌표의 예약 가능 RGB 색상 2회 확인(재클릭 시에도 확인)")
-    lines.append("- 기본/백업 시간칸 모두 미감지: 취소 좌표 (410,810), (410,760) 순으로 클릭 후 닫힘 확인")
+    lines.append("- 기본 회색은 즉시 취소; 미분류일 때만 하절기 동일 시간 백업 확인")
+    lines.append("- 취소: (410,810) 클릭 후 닫힘 확인, 실패 시 (410,760) 클릭 후 재확인")
     lines.append("- 취소 좌표로 시간창이 닫히지 않으면 다음 예약 클릭 없이 중단")
     lines.append("- 다음단계 버튼: 기본 (520,810), 단축운영 백업 (520,760)")
     lines.append("- 시간칸 좌표(동절기):")
@@ -4640,6 +4699,7 @@ def build_process_coordinate_summary_text():
     for key in SUMMER_TIME_OPTIONS:
         x, y = SEASONAL_TIME_POSITIONS["summer"][key]
         lines.append(f"  {key}: ({x},{y})")
+    lines.append(f"- 하절기 단축운영 백업: {SUMMER_SHORT_TIME_POSITIONS}")
     lines.append("")
     lines.append("4) 코트 단계")
     lines.append(f"- 코트창 열림 마커: {format_points(COURT_WINDOW_MARKERS)}")
