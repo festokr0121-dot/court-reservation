@@ -1672,29 +1672,32 @@ def find_available_court(start_court):
 # ============================
 # 달력 좌표
 # ============================
-calendar_bounds = {
-    "5week": {"lt": (55, 225), "rb": (915, 775)},
-    "6week": {"lt": (55, 113), "rb": (915, 775)},
+CALENDAR_WEEKDAY_X = (100, 232, 364, 496, 628, 760, 892)
+CALENDAR_WEEK_ROW_Y = {
+    5: (285, 405, 525, 645, 765),
+    6: (165, 285, 405, 525, 645, 765),
 }
 
+def calendar_date_cell(year, month, day):
+    """Return (visible week count, row, Sunday-based weekday) for a valid date."""
+    first_day = datetime.date(year, month, 1)
+    target_day = datetime.date(year, month, day)
+    if month == 12:
+        next_month = datetime.date(year + 1, 1, 1)
+    else:
+        next_month = datetime.date(year, month + 1, 1)
+    days_in_month = (next_month - first_day).days
+    first_weekday = (first_day.weekday() + 1) % 7
+    needed_rows = (first_weekday + days_in_month + 6) // 7
+    week_count = 6 if needed_rows == 6 else 5
+    weekday = (target_day.weekday() + 1) % 7
+    row = (day + first_weekday - 1) // 7
+    return week_count, row, weekday
+
+
 def get_date_position(year, month, day):
-    mode = calendar_mode_var.get()
-    bounds = calendar_bounds[mode]
-    lt_x, lt_y = bounds["lt"]
-    rb_x, rb_y = bounds["rb"]
-    width = rb_x - lt_x
-    height = rb_y - lt_y
-    week_count = 5 if mode == "5week" else 6
-    cell_w = width / 7
-    cell_h = height / week_count
-    first_weekday = datetime.date(year, month, 1).weekday()
-    first_col = (first_weekday + 1) % 7
-    weekday = datetime.date(year, month, day).weekday()
-    col = (weekday + 1) % 7
-    row = (day + first_col - 1) // 7
-    click_x = lt_x + col * cell_w + cell_w / 2
-    click_y = lt_y + row * cell_h + cell_h / 2
-    return int(click_x), int(click_y)
+    week_count, row, weekday = calendar_date_cell(year, month, day)
+    return CALENDAR_WEEKDAY_X[weekday], CALENDAR_WEEK_ROW_Y[week_count][row]
 
 # ============================
 # F2 실행시간 관련
@@ -4863,9 +4866,10 @@ def build_process_coordinate_summary_text():
     lines.append(f"- F5 전 대기: {REFRESH_PRE_F5_DELAY_SEC:.2f}초")
     lines.append("")
     lines.append("2) 달력 단계")
-    lines.append(f"- 5주 달력 경계: LT{calendar_bounds['5week']['lt']} ~ RB{calendar_bounds['5week']['rb']}")
-    lines.append(f"- 6주 달력 경계: LT{calendar_bounds['6week']['lt']} ~ RB{calendar_bounds['6week']['rb']}")
-    lines.append("- 날짜 클릭 좌표: 위 경계 기반 계산(get_date_position)")
+    lines.append(f"- 5주 달력 행 좌표: {CALENDAR_WEEK_ROW_Y[5]}")
+    lines.append(f"- 6주 달력 행 좌표: {CALENDAR_WEEK_ROW_Y[6]}")
+    lines.append(f"- 달력 열 좌표(일~토): {CALENDAR_WEEKDAY_X}")
+    lines.append("- 날짜 클릭 좌표: 날짜의 월/연도에서 표시 주수를 자동 판별(get_date_position)")
     lines.append("")
     lines.append("3) 시간 단계")
     lines.append(f"- 시간창 열림 마커: {format_points(TIME_WINDOW_MARKERS)}")
@@ -5457,25 +5461,6 @@ calendar_auto_radio = ttk.Radiobutton(root, text="달력 자동 클릭", variabl
 calendar_manual_radio.grid(row=15, column=0)
 calendar_auto_radio.grid(row=15, column=1)
 
-# 달력 모드 (5주/6주)
-calendar_mode_var = tk.StringVar(value="5week")
-
-def set_calendar_5week():
-    calendar_mode_var.set("5week")
-    with open(settings_path("calendar_settings.txt"), "w") as f:
-        f.write("5week")
-
-def set_calendar_6week():
-    calendar_mode_var.set("6week")
-    with open(settings_path("calendar_settings.txt"), "w") as f:
-        f.write("6week")
-
-calendar5_radio = ttk.Radiobutton(root, text="달력 5주", variable=calendar_mode_var, value="5week", command=set_calendar_5week)
-calendar6_radio = ttk.Radiobutton(root, text="달력 6주", variable=calendar_mode_var, value="6week", command=set_calendar_6week)
-
-calendar5_radio.grid(row=16, column=0)
-calendar6_radio.grid(row=16, column=1)
-
 # 결제 모드
 mode_var = tk.StringVar(value="wait")
 
@@ -5919,14 +5904,8 @@ def load_profile_settings():
         variable.set(delay_profile_values[mode][name])
 
 def load_calendar_settings():
-    if not os.path.exists(settings_path("calendar_settings.txt")):
-        return
-    with open(settings_path("calendar_settings.txt"), "r") as f:
-        mode = f.read().strip()
-    if mode == "5week":
-        calendar_mode_var.set("5week")
-    elif mode == "6week":
-        calendar_mode_var.set("6week")
+    """Keep the legacy startup hook while ignoring obsolete manual week settings."""
+    return
 
 def load_calendar_click_settings():
     if not os.path.exists(settings_path("calendar_click_settings.txt")):
