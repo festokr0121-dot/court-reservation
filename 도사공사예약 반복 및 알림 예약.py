@@ -738,8 +738,13 @@ def read_calendar_month_by_ocr():
     return (int(match.group(1)), int(match.group(2))), text
 
 
+verified_calendar_month = None
+
+
 def wait_for_calendar_month(target_year, target_month):
     """Wait for the calendar heading to show the first reservation's year/month."""
+    global verified_calendar_month
+    verified_calendar_month = None
     start = time.monotonic()
     deadline = start + CALENDAR_MONTH_OCR_TIMEOUT_SEC
     detected_month = None
@@ -757,6 +762,7 @@ def wait_for_calendar_month(target_year, target_month):
             f"read_sec={time.monotonic() - read_started:.3f} elapsed_sec={time.monotonic() - start:.3f}"
         )
         if detected_month == (target_year, target_month):
+            verified_calendar_month = (target_year, target_month)
             elapsed = time.monotonic() - start
             print(
                 f"[CALENDAR-MONTH] result=PASS "
@@ -1478,7 +1484,7 @@ def safe_click(x, y, before_click=None, after_click=None, action=None):
 
 def is_reservation_available(res):
     t = res["time"]
-    candidates = [time_positions.get(t), short_time_positions.get(t)]
+    candidates = [time_positions.get(t), summer_chuseok_backup_time_positions.get(t)]
     for pos in candidates:
         if not pos:
             continue
@@ -1664,6 +1670,24 @@ def cancel_time_window_by_coordinates_and_continue():
     return False
 
 
+def cancel_time_window_at_coordinate_and_continue(x, y, label):
+    """Use one flow-specific cancel coordinate, then verify or clean up the window."""
+    if not safe_click(x, y, action=label):
+        print(
+            f"[TIME-CANCEL-COORD] {label} 클릭 실패 coord=({x},{y}) "
+            "→ ESC/X 정리 시도"
+        )
+        return cancel_time_selection_with_fallback("time")
+    if wait_for_time_window_close(timeout=TIME_WINDOW_CLOSE_TIMEOUT_SEC):
+        print(f"[TIME-CANCEL-COORD] {label} 닫힘 확인 coord=({x},{y})")
+        return True
+    print(
+        f"[TIME-CANCEL-COORD] {label} 닫힘 미확인 coord=({x},{y}) "
+        "→ ESC/X 정리 시도"
+    )
+    return cancel_time_selection_with_fallback("time")
+
+
 def cancel_time_window_and_continue():
     """Send ESC twice; if the time window stays open, click its X button."""
     return close_stage_window_with_fallback("time")
@@ -1690,18 +1714,25 @@ def wait_for_next_reservation_transition():
 # 시간 / 코트 좌표
 # ============================
 time_positions = {
-    "06:00": (309, 471),
+    "06:00": (317, 465),
     "08:00": (483, 466),
     "10:00": (651, 472),
-    "12:00": (316, 568),
+    "12:00": (315, 566),
     "14:00": (483, 565),
     "16:00": (655, 568),
-    "18:00": (313, 665),
+    "18:00": (313, 672),
     "20:00": (485, 668),
+    "07:00": (317, 465),
+    "09:00": (483, 466),
+    "11:00": (651, 472),
+    "13:00": (315, 566),
+    "15:00": (483, 565),
+    "17:00": (655, 568),
+    "19:00": (313, 672),
 }
 
-# 단축운영 시간표 좌표 (기본 시간표 감지 실패 시 백업으로 사용)
-short_time_positions = {
+# 하절기 추석 백업좌표 (기본 시간표 감지 실패 시 사용)
+summer_chuseok_backup_time_positions = {
     "08:00": (270, 543),
     "10:00": (440, 543),
     "12:00": (604, 541),
@@ -1725,6 +1756,7 @@ WINDOW_OPEN_COLOR = (56, 89, 153)
 TIME_WINDOW_OPEN_COLOR = (56, 90, 155)
 TIME_AVAILABLE_COLORS = [TARGET_COLOR, (56, 89, 153)]
 TIME_AVAILABLE_HSV_COLORS = [rgb_to_hsv_deg(*c) for c in TIME_AVAILABLE_COLORS]
+TIME_SLOT_GRAY_COLOR = (204, 204, 204)
 WINDOW_OPEN_HSV = rgb_to_hsv_deg(*WINDOW_OPEN_COLOR)
 TIME_WINDOW_OPEN_HSV = rgb_to_hsv_deg(*TIME_WINDOW_OPEN_COLOR)
 SELECTED_HSV = rgb_to_hsv_deg(*SELECTED_COLOR)
@@ -1857,39 +1889,42 @@ def find_available_court(start_court):
 # ============================
 # 달력 좌표
 # ============================
-calendar_bounds = {
-    "5week": {"lt": (55, 225), "rb": (915, 775)},
-    "6week": {"lt": (55, 113), "rb": (915, 775)},
-}
-CALENDAR_5WEEK_COLUMN_X = (95, 229, 363, 498, 632, 766, 900)
-CALENDAR_5WEEK_FIRST_ROW_Y = 285
-CALENDAR_5WEEK_ROW_STEP_Y = 120
+CALENDAR_COLUMN_X = (100, 232, 364, 496, 628, 760, 892)
+CALENDAR_LAST_ROW_Y = 765
+CALENDAR_ROW_STEP_Y = 120
 MANUAL_DATE_HOVER_RESET_POSITION = (15, 1000)
 MANUAL_DATE_HOVER_RESET_WAIT_SEC = 0.1
 
 def get_date_position(year, month, day):
-    mode = calendar_mode_var.get()
-    bounds = calendar_bounds[mode]
-    lt_x, lt_y = bounds["lt"]
-    rb_x, rb_y = bounds["rb"]
-    width = rb_x - lt_x
-    height = rb_y - lt_y
-    week_count = 5 if mode == "5week" else 6
-    cell_w = width / 7
-    cell_h = height / week_count
-    first_weekday = datetime.date(year, month, 1).weekday()
-    first_col = (first_weekday + 1) % 7
-    weekday = datetime.date(year, month, day).weekday()
-    col = (weekday + 1) % 7
-    row = (day + first_col - 1) // 7
-    if mode == "5week":
-        return (
-            CALENDAR_5WEEK_COLUMN_X[col],
-            CALENDAR_5WEEK_FIRST_ROW_Y + row * CALENDAR_5WEEK_ROW_STEP_Y,
+    date = datetime.date(year, month, day)
+    first = date.replace(day=1)
+    next_month = (first.replace(day=28) + datetime.timedelta(days=4)).replace(day=1)
+    last_day = (next_month - datetime.timedelta(days=1)).day
+    first_col = (first.weekday() + 1) % 7
+    week_count = (first_col + last_day + 6) // 7
+    row = (first_col + day - 1) // 7
+    col = (date.weekday() + 1) % 7
+    return (
+        CALENDAR_COLUMN_X[col],
+        CALENDAR_LAST_ROW_Y - (week_count - 1 - row) * CALENDAR_ROW_STEP_Y,
+    )
+
+
+def is_verified_calendar_month(date_text):
+    date = datetime.date.fromisoformat(str(date_text))
+    expected = (date.year, date.month)
+    if verified_calendar_month != expected:
+        message = (
+            f"❌ 예약 달력 연·월 미확인 (목표 {date.year:04d}-{date.month:02d}) "
+            "- 날짜 클릭 중단"
         )
-    click_x = lt_x + col * cell_w + cell_w / 2
-    click_y = lt_y + row * cell_h + cell_h / 2
-    return int(click_x), int(click_y)
+        status.set(message)
+        print(
+            f"[CALENDAR-MONTH] result=FAIL expected={date:%Y-%m} "
+            f"verified={verified_calendar_month} next=stop"
+        )
+        return False
+    return True
 
 # ============================
 # F2 실행시간 관련
@@ -2916,7 +2951,9 @@ def wait_for_people_input_completed(timeout=0.5):
     return False
 
 
-def page_down_and_fix(date_str, reservation_id=None, check_white=False):
+def page_down_and_fix(date_str, reservation_id=None, check_white=True):
+    if not is_verified_calendar_month(date_str):
+        return None
     if not safe_sleep(DATE_CLICK_PREP_DELAY_SEC):
         return
 
@@ -2928,7 +2965,7 @@ def page_down_and_fix(date_str, reservation_id=None, check_white=False):
     y, m, d = map(int, date_str.split("-"))
     dx, dy = get_date_position(y, m, d)
 
-    if check_white and calendar_mode_var.get() == "5week":
+    if check_white:
         pyautogui.moveTo(*MANUAL_DATE_HOVER_RESET_POSITION)
         if not safe_sleep(MANUAL_DATE_HOVER_RESET_WAIT_SEC):
             return
@@ -2941,6 +2978,7 @@ def page_down_and_fix(date_str, reservation_id=None, check_white=False):
             f"next={'click-date' if matched else 'next-reservation'}"
         )
         if not matched:
+            status.set(f"{reservation_id}번 날짜 흰색 미감지 RGB={rgb} → 다음 예약")
             return False
 
     if not safe_sleep(DATE_CLICK_BEFORE_CLICK_DELAY_SEC):
@@ -2966,7 +3004,7 @@ def color_close(r, g, b, target, tol=8):
 def log_time_detection_debug(target_time):
     """시간칸 감지 실패 원인 분석용 상세 로그."""
     default_pos = time_positions.get(target_time)
-    backup_pos = short_time_positions.get(target_time)
+    backup_pos = summer_chuseok_backup_time_positions.get(target_time)
 
     if default_pos:
         dx, dy = default_pos
@@ -3009,12 +3047,12 @@ def log_time_detection_debug(target_time):
             v_tol=0.40,
         )
         print(
-            f"[TIME-DEBUG] 백업표 {target_time} ({bx},{by}) "
+            f"[TIME-DEBUG] 하절기 추석 백업표 {target_time} ({bx},{by}) "
             f"RGB=({br},{bg},{bb}) TARGETS={TIME_AVAILABLE_COLORS} "
             f"tol=20 area={backup_hits}/{backup_total} match={backup_match}"
         )
     else:
-        print(f"[TIME-DEBUG] 백업표 {target_time} 좌표 없음")
+        print(f"[TIME-DEBUG] 하절기 추석 백업표 {target_time} 좌표 없음")
 
 def click_and_confirm_selection(x, y, timeout=0.5, selected_color=SELECTED_COLOR,
                                 skip_if_selected=False, before_click=None, label="selection",
@@ -3145,81 +3183,87 @@ def wait_payment_result(timeout=2.0, transition_log=None):
     return "UNKNOWN"
 
 
-def detect_time_slot_position(target_time):
-    """기본/백업 시간표에서 target_time 좌표를 감지해 반환한다."""
-    selected_pos = None
-    selected_source = None
-
-    default_pos = time_positions.get(target_time)
-    if default_pos:
-        tx, ty = default_pos
-        matched, hits, total, sample = temporal_color_confirm_details(
-            sample_count=2,
-            required=1,
-            interval=0.0,
-            x=tx,
-            y=ty,
-            targets=TIME_AVAILABLE_COLORS,
-            tol=18,
-            radius=1,
-            min_hits=2,
-            use_strong=True,
-            hsv_targets=TIME_AVAILABLE_HSV_COLORS,
-            h_tol=20.0,
-            s_tol=0.35,
-            v_tol=0.35,
-        )
-        dr, dg, db = fast_pixel_strong(tx, ty)
+def detect_time_slot_color_state(target_time, position, source):
+    """Classify a time coordinate as available, gray, or neither."""
+    if position is None:
         log_color_detection(
-            "time-slot-default", matched, coords=(tx, ty), rgb=(dr, dg, db),
+            f"time-slot-{source}", False, target=TIME_AVAILABLE_COLORS,
+            detail=f"time={target_time} coord=missing state=unavailable",
+        )
+        return "unavailable"
+
+    x, y = position
+    is_backup = source == "backup"
+    matched, hits, total, sample = temporal_color_confirm_details(
+        sample_count=2,
+        required=1,
+        interval=0.0,
+        x=x,
+        y=y,
+        targets=TIME_AVAILABLE_COLORS,
+        tol=20 if is_backup else 18,
+        radius=1,
+        min_hits=2,
+        use_strong=not is_backup,
+        hsv_targets=TIME_AVAILABLE_HSV_COLORS,
+        h_tol=22.0 if is_backup else 20.0,
+        s_tol=0.40 if is_backup else 0.35,
+        v_tol=0.40 if is_backup else 0.35,
+    )
+    rgb = fast_pixel(x, y) if is_backup else fast_pixel_strong(x, y)
+    state = "available" if matched else "unavailable"
+    if matched:
+        label = "time-slot-backup" if is_backup else "time-slot-default"
+        log_color_detection(
+            label, True, coords=position, rgb=rgb,
             target=TIME_AVAILABLE_COLORS,
-            detail=f"time={target_time} hits={hits}/{total} sample={sample}/2",
+            detail=f"time={target_time} hits={hits}/{total} sample={sample}/2 state={state}",
         )
-        if matched:
-            selected_pos = (tx, ty)
-            selected_source = "default"
-    else:
-        log_color_detection(
-            "time-slot-default", False, target=TIME_AVAILABLE_COLORS,
-            detail=f"time={target_time} coord=missing",
-        )
+        return state
 
-    if selected_pos is None:
-        backup_pos = short_time_positions.get(target_time)
-        if backup_pos:
-            tx, ty = backup_pos
-            matched, hits, total, sample = temporal_color_confirm_details(
-                sample_count=2,
-                required=1,
-                interval=0.0,
-                x=tx,
-                y=ty,
-                targets=TIME_AVAILABLE_COLORS,
-                tol=20,
-                radius=1,
-                min_hits=2,
-                use_strong=False,
-                hsv_targets=TIME_AVAILABLE_HSV_COLORS,
-                h_tol=22.0,
-                s_tol=0.40,
-                v_tol=0.40,
-            )
-            br, bg, bb = fast_pixel(tx, ty)
-            log_color_detection(
-                "time-slot-backup", matched, coords=(tx, ty), rgb=(br, bg, bb),
-                target=TIME_AVAILABLE_COLORS,
-                detail=f"time={target_time} hits={hits}/{total} sample={sample}/2",
-            )
-            if matched:
-                selected_pos = (tx, ty)
-                selected_source = "backup"
-        else:
-            log_color_detection(
-                "time-slot-backup", False, target=TIME_AVAILABLE_COLORS,
-                detail=f"time={target_time} coord=missing",
-            )
+    gray, gray_hits, gray_total, gray_sample = temporal_color_confirm_details(
+        sample_count=2,
+        required=1,
+        interval=0.0,
+        x=x,
+        y=y,
+        targets=TIME_SLOT_GRAY_COLOR,
+        tol=0,
+        radius=0,
+        min_hits=1,
+        use_strong=False,
+    )
+    gray_rgb = fast_pixel(x, y)
+    if gray:
+        state = "gray"
+    label = "time-slot-backup" if is_backup else "time-slot-default"
+    log_color_detection(
+        label, gray, coords=position, rgb=gray_rgb,
+        target=TIME_SLOT_GRAY_COLOR,
+        detail=(
+            f"time={target_time} blue_hits={hits}/{total} "
+            f"gray_hits={gray_hits}/{gray_total} sample={gray_sample}/2 state={state}"
+        ),
+    )
+    return state
 
-    return selected_pos, selected_source
+
+def detect_time_slot_position(target_time):
+    """Check default first; only a non-blue, non-gray result reaches the backup."""
+    default_pos = time_positions.get(target_time)
+    default_state = detect_time_slot_color_state(target_time, default_pos, "default")
+    if default_state == "available":
+        return default_pos, "default", default_state
+    if default_state == "gray":
+        return default_pos, "default", default_state
+
+    backup_pos = summer_chuseok_backup_time_positions.get(target_time)
+    backup_state = detect_time_slot_color_state(target_time, backup_pos, "backup")
+    if backup_state == "available":
+        return backup_pos, "backup", backup_state
+    if backup_state == "gray":
+        return backup_pos, "backup", backup_state
+    return None, None, "unavailable"
 
 def confirm_time_slot_before_click(x, y):
     """Require the actual click point to match an available color in both samples."""
@@ -3337,7 +3381,28 @@ def run_reservation(res, time_window_confirmed=False, monitor_manual_stall=False
                     print("[TIME-WINDOW-FOCUS] 수동모드 포커스 클릭 coord=(15,1000)")
                 return NEXT_RESERVATION_AFTER_ESC
 
-            selected_pos, selected_source = detect_time_slot_position(res["time"])
+            selected_pos, selected_source, slot_state = detect_time_slot_position(
+                res["time"]
+            )
+
+            if slot_state == "gray":
+                x, y = (
+                    TIME_WINDOW_CANCEL_COORDINATES[0]
+                    if selected_source == "default"
+                    else TIME_WINDOW_CANCEL_COORDINATES[1]
+                )
+                label = (
+                    "기본 시간좌표 회색 취소"
+                    if selected_source == "default"
+                    else "백업 시간좌표 회색 취소"
+                )
+                print(
+                    f"[TIME-SLOT-GRAY] time={res['time']} source={selected_source} "
+                    f"next_cancel=({x},{y})"
+                )
+                mark_stage("time", False)
+                cancel_time_window_at_coordinate_and_continue(x, y, label)
+                return NEXT_RESERVATION_AFTER_ESC
 
             if selected_pos is None:
                 print("❌ 기본/백업 시간칸 모두 감지 실패 → 취소 좌표 클릭 후 다음 예약")
@@ -3701,7 +3766,7 @@ def run_reservation(res, time_window_confirmed=False, monitor_manual_stall=False
 # 선택 예약 실행
 # ============================
 def run_selected():
-    global emergency_stop, running, next_auto_run_at, auto_repeat_armed, added_cooldown_until, pause_requested
+    global emergency_stop, running, next_auto_run_at, auto_repeat_armed, added_cooldown_until, pause_requested, verified_calendar_month
 
     if running:
         return
@@ -3738,7 +3803,17 @@ def run_selected():
     }
 
     if calendar_click_mode.get() == "auto":
-        page_down_and_fix(res["date"], res["id"])
+        verified_calendar_month = None
+        date = datetime.date.fromisoformat(str(res["date"]))
+        if not wait_for_calendar_month(date.year, date.month):
+            status.set(f"❌ 달력 연·월 미확인 (목표 {date:%Y-%m}) - 선택 예약 중단")
+            running = False
+            print_run_summary_once("run_selected_end")
+            return
+        if page_down_and_fix(res["date"], res["id"]) is not True:
+            running = False
+            print_run_summary_once("run_selected_end")
+            return
 
     status.set(f"{res['id']}번 예약 시작 ({res['date']} {res['time']})")
     started_at = time.monotonic()
@@ -4107,6 +4182,8 @@ def clear_manual_start_popup():
 
 def click_manual_date_with_retry(date_text, reservation_id, date_position=None):
     """Check popups and white date pixels; return SKIP_DATE for unavailable dates."""
+    if not is_verified_calendar_month(date_text):
+        return None
     if date_position is None:
         try:
             year, month, day = map(int, str(date_text).split("-"))
@@ -4513,11 +4590,12 @@ def start_on_enter(
     click_repeat_base=None,
     list_repeat_base=None,
 ):
-    global emergency_stop, auto_repeat_armed, next_auto_run_at, refresh_repeat_enabled, sync_done_for_target, refresh_stop_guard_enabled, pause_requested
+    global emergency_stop, auto_repeat_armed, next_auto_run_at, refresh_repeat_enabled, sync_done_for_target, refresh_stop_guard_enabled, pause_requested, verified_calendar_month
     repeat_from_auto = from_auto
     if from_auto and not from_f2 and (pause_requested or emergency_stop):
         return
     emergency_stop = False
+    verified_calendar_month = None
     pause_requested = False
     auto_repeat_armed = False
 
@@ -4704,7 +4782,7 @@ def start_on_enter(
                 status.set("⚠ ESC로 취소됨")
                 return
 
-            # In 5-week auto mode, white gates the date click; the opened window is still verified.
+            # White gates the date click; the opened window is still verified.
             date_pos = get_first_reservation_date_position()
             if date_pos is None:
                 status.set("❌ 예약리스트 1번 날짜를 찾지 못해 자동 시작 중단")
@@ -4714,62 +4792,63 @@ def start_on_enter(
             dx, dy = date_pos
             first_item = get_tree_items_sorted_by_id()[0]
             first_values = tree.item(first_item).get("values", [])
-            if calendar_mode_var.get() == "5week":
-                pyautogui.moveTo(*MANUAL_DATE_HOVER_RESET_POSITION)
-                if not safe_sleep(MANUAL_DATE_HOVER_RESET_WAIT_SEC):
+            if not is_verified_calendar_month(first_values[1]):
+                return
+            pyautogui.moveTo(*MANUAL_DATE_HOVER_RESET_POSITION)
+            if not safe_sleep(MANUAL_DATE_HOVER_RESET_WAIT_SEC):
+                status.set("⚠ ESC로 취소됨")
+                return
+            date_rgb = fast_pixel(dx, dy)
+            date_available = date_rgb == (255, 255, 255)
+            log_popup_event(
+                f"[AUTO-START-DATE-COLOR] attempt={attempt} "
+                f"reservation={first_values[0]} date={first_values[1]} "
+                f"coord=({dx},{dy}) pointer={MANUAL_DATE_HOVER_RESET_POSITION} "
+                f"detection=pixel-only rgb={date_rgb} target=(255,255,255) "
+                f"matched={date_available} "
+                f"next={'date-click-then-window-detection' if date_available else 'pageup-then-restart'}"
+            )
+            if not date_available:
+                status.set(
+                    f"첫 예약 날짜 흰색 미감지 RGB={date_rgb} "
+                    "→ 시작 흐름 초기화 후 PageUp, 처음부터 재시도"
+                )
+                log_popup_event(
+                    f"[AUTO-START-RECOVERY] attempt={attempt} "
+                    "reason=first-date-not-white reset=start-flow"
+                )
+                if not safe_sleep(0.1):
                     status.set("⚠ ESC로 취소됨")
                     return
-                date_rgb = fast_pixel(dx, dy)
-                date_available = date_rgb == (255, 255, 255)
-                log_popup_event(
-                    f"[AUTO-START-DATE-COLOR] attempt={attempt} "
-                    f"reservation={first_values[0]} date={first_values[1]} "
-                    f"coord=({dx},{dy}) pointer={MANUAL_DATE_HOVER_RESET_POSITION} "
-                    f"detection=pixel-only rgb={date_rgb} target=(255,255,255) "
-                    f"matched={date_available} "
-                    f"next={'date-click-then-window-detection' if date_available else 'pageup-then-restart'}"
+                logged_click(
+                    900,
+                    990,
+                    action="자동 첫 날짜 흰색 미감지 복구 포커스",
                 )
-                if not date_available:
-                    status.set(
-                        f"첫 예약 날짜 흰색 미감지 RGB={date_rgb} "
-                        "→ 시작 흐름 초기화 후 PageUp, 처음부터 재시도"
+                if not safe_sleep(0.1):
+                    status.set("⚠ ESC로 취소됨")
+                    return
+                if not send_pageup_to_reservation_window(
+                    "auto-first-date-not-white",
+                    click_page=False,
+                    focused_window_only=True,
+                    focus_wait_sec=0.0,
+                ):
+                    stop_all_automation(
+                        "❌ 첫 예약 날짜 색상 확인 실패 후 예약 브라우저 PageUp 실패"
                     )
-                    log_popup_event(
-                        f"[AUTO-START-RECOVERY] attempt={attempt} "
-                        "reason=first-date-not-white reset=start-flow"
-                    )
-                    if not safe_sleep(0.1):
-                        status.set("⚠ ESC로 취소됨")
-                        return
-                    logged_click(
-                        900,
-                        990,
-                        action="자동 첫 날짜 흰색 미감지 복구 포커스",
-                    )
-                    if not safe_sleep(0.1):
-                        status.set("⚠ ESC로 취소됨")
-                        return
-                    if not send_pageup_to_reservation_window(
-                        "auto-first-date-not-white",
-                        click_page=False,
-                        focused_window_only=True,
-                        focus_wait_sec=0.0,
-                    ):
-                        stop_all_automation(
-                            "❌ 첫 예약 날짜 색상 확인 실패 후 예약 브라우저 PageUp 실패"
-                        )
-                        return
-                    if not safe_sleep(0.5):
-                        status.set("⚠ ESC로 취소됨")
-                        return
-                    log_popup_event(
-                        f"[AUTO-START] attempt={attempt} step=first-date-color "
-                        f"result=NOT_WHITE rgb={date_rgb} "
-                        "date-click=skipped reset=start-flow "
-                        "wait=0.1 focus-click=(15,1000) focus-wait=0.1 "
-                        "pageup-wait=0.5 next=restart-from-start"
-                    )
-                    continue
+                    return
+                if not safe_sleep(0.5):
+                    status.set("⚠ ESC로 취소됨")
+                    return
+                log_popup_event(
+                    f"[AUTO-START] attempt={attempt} step=first-date-color "
+                    f"result=NOT_WHITE rgb={date_rgb} "
+                    "date-click=skipped reset=start-flow "
+                    "wait=0.1 focus-click=(15,1000) focus-wait=0.1 "
+                    "pageup-wait=0.5 next=restart-from-start"
+                )
+                continue
 
             logged_date_click(
                 str(first_values[1]),
@@ -4778,11 +4857,10 @@ def start_on_enter(
                 first_values[0],
                 attempt=attempt,
             )
-            if calendar_mode_var.get() == "5week":
-                log_popup_event(
-                    f"[AUTO-START-DATE-COLOR] attempt={attempt} "
-                    "result=WHITE date-click=sent next=time-window-detection"
-                )
+            log_popup_event(
+                f"[AUTO-START-DATE-COLOR] attempt={attempt} "
+                "result=WHITE date-click=sent next=time-window-detection"
+            )
             if not safe_sleep(0.1):
                 status.set("⚠ ESC로 취소됨")
                 return
@@ -4794,11 +4872,10 @@ def start_on_enter(
             )
 
             if time_window_ready:
-                if calendar_mode_var.get() == "5week":
-                    log_popup_event(
-                        f"[AUTO-START-DATE-COLOR] attempt={attempt} "
-                        "time-window=OPEN next=continue-reservation"
-                    )
+                log_popup_event(
+                    f"[AUTO-START-DATE-COLOR] attempt={attempt} "
+                    "time-window=OPEN next=continue-reservation"
+                )
                 print(
                     f"[AUTO-START] attempt={attempt} "
                     "step=time-window result=PASS → 시간 선택 진행"
@@ -5158,7 +5235,6 @@ def run_reservation_items(
                 date_click_result = page_down_and_fix(
                     res["date"],
                     res["id"],
-                    check_white=calendar_mode_var.get() == "5week",
                 )
                 if date_click_result is False:
                     continue
@@ -5282,7 +5358,18 @@ def run_reservation_items(
 # CRUD + UI + 메인 루프
 # ============================
 reservations = []
-TIME_OPTIONS = ["06:00", "08:00", "10:00", "12:00", "14:00", "16:00", "18:00", "20:00"]
+SUMMER_TIME_OPTIONS = ["06:00", "08:00", "10:00", "12:00", "14:00", "16:00", "18:00", "20:00"]
+WINTER_TIME_OPTIONS = ["07:00", "09:00", "11:00", "13:00", "15:00", "17:00", "19:00"]
+
+
+def get_seasonal_time_options(reservation_date):
+    if reservation_date.month in (12, 1, 2):
+        return "동절기", WINTER_TIME_OPTIONS
+    return "하절기", SUMMER_TIME_OPTIONS
+
+
+active_time_season = None
+saved_time_selection = []
 
 def get_selected_dates_from_ui():
     indices = date_listbox.curselection()
@@ -5306,6 +5393,46 @@ def refresh_time_listbox_height(min_rows=8, max_rows=24):
     rows = max(min_rows, min(max_rows, rows))
     time_listbox.config(height=rows)
 
+
+def refresh_seasonal_time_options(event=None):
+    global active_time_season, saved_time_selection
+    dates = get_selected_dates_from_ui()
+    seasons = {
+        get_seasonal_time_options(datetime.date.fromisoformat(d))[0]
+        for d in dates
+    }
+    if len(seasons) != 1:
+        time_listbox.delete(0, tk.END)
+        active_time_season = None
+        refresh_time_listbox_height()
+        if seasons:
+            season_label_var.set("예약 조건 설정 - 계절별로 날짜를 나누어 선택하세요")
+            status.set("하절기와 동절기 날짜는 나누어 선택하세요")
+        else:
+            season_label_var.set("예약 조건 설정 - 예약 날짜를 선택하세요")
+        return
+
+    season = seasons.pop()
+    if season != active_time_season:
+        previous_season = active_time_season
+        options = WINTER_TIME_OPTIONS if season == "동절기" else SUMMER_TIME_OPTIONS
+        time_listbox.delete(0, tk.END)
+        for index, option in enumerate(options):
+            time_listbox.insert(tk.END, option)
+            if previous_season is None and option in saved_time_selection:
+                time_listbox.selection_set(index)
+        saved_time_selection = []
+        refresh_time_listbox_height()
+        active_time_season = season
+    month_range = "12~2월" if season == "동절기" else "3~11월"
+    season_label_var.set(f"예약 조건 설정 - {season} ({month_range}, 선택 날짜 기준)")
+
+
+def is_valid_reservation_time(reservation_date, reservation_time):
+    _, options = get_seasonal_time_options(datetime.date.fromisoformat(reservation_date))
+    return reservation_time in options
+
+
 def add_date_to_list(date_text):
     if not date_text:
         return
@@ -5318,6 +5445,7 @@ def add_date_to_list(date_text):
     for d in existing:
         date_listbox.insert(tk.END, d)
     refresh_date_listbox_height()
+    refresh_seasonal_time_options()
 
 def remove_selected_dates():
     indices = list(date_listbox.curselection())
@@ -5327,15 +5455,18 @@ def remove_selected_dates():
     for i in reversed(indices):
         date_listbox.delete(i)
     refresh_date_listbox_height()
+    refresh_seasonal_time_options()
     status.set("선택한 날짜를 제거했습니다")
 
 def clear_date_list():
     date_listbox.delete(0, tk.END)
     refresh_date_listbox_height()
+    refresh_seasonal_time_options()
     status.set("날짜 리스트를 초기화했습니다")
 
 def clear_date_selection():
     date_listbox.selection_clear(0, tk.END)
+    refresh_seasonal_time_options()
     status.set("날짜 선택을 해제했습니다")
 
 def fill_date_list(start_date=None, days=20):
@@ -5346,6 +5477,7 @@ def fill_date_list(start_date=None, days=20):
         d = start_date + datetime.timedelta(days=i)
         date_listbox.insert(tk.END, d.strftime("%Y-%m-%d"))
     refresh_date_listbox_height()
+    refresh_seasonal_time_options()
 
 def fill_date_list_until_day(total_days=17):
     # 당일을 1일로 계산해서 total_days 만큼만 표시
@@ -5355,6 +5487,7 @@ def fill_date_list_until_day(total_days=17):
         d = today + datetime.timedelta(days=i)
         date_listbox.insert(tk.END, d.strftime("%Y-%m-%d"))
     refresh_date_listbox_height()
+    refresh_seasonal_time_options()
 
 def select_date_by_rule(rule):
     date_listbox.selection_clear(0, tk.END)
@@ -5375,6 +5508,7 @@ def select_date_by_rule(rule):
 
         if ok:
             date_listbox.selection_set(i)
+    refresh_seasonal_time_options()
 
 def set_next_month_dates(days=8):
     today = datetime.date.today()
@@ -5412,8 +5546,14 @@ def add_reservation():
     courts = [court_var.get()] if court_var.get() else list(court_cb["values"])
     peoples = [people_var.get()] if people_var.get() else list(people_cb["values"])
 
+    if len({get_seasonal_time_options(datetime.date.fromisoformat(d))[0] for d in dates}) > 1:
+        status.set("하절기와 동절기 날짜는 나누어 선택하세요")
+        return
     if not (dates and times and courts and peoples):
         status.set("날짜/시간/코트/인원을 모두 선택하세요")
+        return
+    if any(not is_valid_reservation_time(d, t) for d in dates for t in times):
+        status.set("선택한 날짜에 맞는 계절별 예약 시간을 선택하세요")
         return
 
     next_id = len(tree.get_children()) + 1
@@ -5458,6 +5598,9 @@ def modify_reservation():
 
     date_sel = get_selected_dates_from_ui()
     time_sel = get_selected_times_from_ui()
+    if len({get_seasonal_time_options(datetime.date.fromisoformat(d))[0] for d in date_sel}) > 1:
+        status.set("하절기와 동절기 날짜는 나누어 선택하세요")
+        return
     d = date_sel[0] if date_sel else values[1]
     t = time_sel[0] if time_sel else values[2]
     c = court_var.get()
@@ -5465,6 +5608,9 @@ def modify_reservation():
 
     if not (d and t and c and p):
         status.set("날짜/시간/코트/인원을 모두 선택하세요")
+        return
+    if not is_valid_reservation_time(d, t):
+        status.set("선택한 날짜에 맞는 계절별 예약 시간을 선택하세요")
         return
 
     tree.item(item, values=(values[0], d, t, c, p))
@@ -5625,11 +5771,13 @@ def build_process_coordinate_summary_text():
     lines.append(f"- F5 전 대기: {REFRESH_PRE_F5_DELAY_SEC:.2f}초")
     lines.append("")
     lines.append("2) 달력 단계")
-    lines.append(f"- 5주 날짜 좌표: 일~토 X={CALENDAR_5WEEK_COLUMN_X}, 1~5주 Y={tuple(CALENDAR_5WEEK_FIRST_ROW_Y + row * CALENDAR_5WEEK_ROW_STEP_Y for row in range(5))}")
-    lines.append(f"- 6주 달력 경계: LT{calendar_bounds['6week']['lt']} ~ RB{calendar_bounds['6week']['rb']}")
-    lines.append("- 날짜 클릭·색상 감지 좌표: 5주는 지정 좌표, 6주는 경계 기반 계산(get_date_position)")
-    lines.append("- 자동 시작 첫 예약 날짜(5주): 날짜 클릭 전 픽셀 흰색 확인. 흰색이 아니면 현재 시작 흐름을 초기화하고 0.1초 대기 → (15,1000) 클릭 → 0.1초 대기 → PageUp → 0.5초 대기 후 관내예약 시작부터 재시도. 예약 완료 표시/목록 상태는 초기화하지 않음.")
-    lines.append("- 자동 예약목록 날짜 클릭: 5주 달력은 날짜 클릭 전 마우스를 달력 밖에 두고 픽셀만 감지. 흰색이면 클릭, 흰색이 아니면 예약을 클릭 없이 건너뛰고 다음 항목으로 진행. 6주 달력은 기존 동작 유지.")
+    lines.append(f"- 날짜 좌표: 일~토 X={CALENDAR_COLUMN_X}")
+    for weeks in (4, 5, 6):
+        ys = tuple(CALENDAR_LAST_ROW_Y - (weeks - 1 - row) * CALENDAR_ROW_STEP_Y for row in range(weeks))
+        lines.append(f"- {weeks}주 달력 Y={ys} (예약 연·월 기준 자동 계산)")
+    lines.append("- 날짜 클릭 전 OCR로 확인한 달력 연·월과 예약 연·월이 일치해야 함.")
+    lines.append("- 자동 시작 첫 날짜: 흰색 미감지 시 날짜를 클릭하지 않고 시작 흐름을 재시도.")
+    lines.append("- 자동 예약목록 날짜: 흰색 미감지 시 날짜를 클릭하지 않고 다음 항목으로 진행.")
     lines.append("")
     lines.append("3) 시간 단계")
     lines.append(f"- 시간창 열림 마커: {format_points(TIME_WINDOW_MARKERS)}")
@@ -5640,17 +5788,20 @@ def build_process_coordinate_summary_text():
         f"시간창 최대 {WINDOW_OPEN_MARKER_MAX_WAIT_SEC:.2f}초(다른 창은 각 열림 대기값), 이후 OCR 1회, "
         f"실패 시 마커 {WINDOW_LATE_OPEN_GRACE_SEC:.2f}초 추가 확인"
     )
-    lines.append("- 시간칸 클릭 조건: 클릭 좌표의 예약 가능 RGB 색상 2회 확인(재클릭 시에도 확인)")
-    lines.append("- 기본/백업 시간칸 모두 미감지: 취소 좌표 (410,810), (410,760) 순으로 클릭 후 닫힘 확인")
-    lines.append("- 취소 좌표로 시간창이 닫히지 않으면 다음 예약 클릭 없이 중단")
-    lines.append("- 다음단계 버튼: 기본 (520,810), 단축운영 백업 (520,760)")
+    lines.append("- 기본/백업 시간칸 색 분기: 파랑=시간 선택, 회색 RGB(204,204,204)=해당 취소좌표, 그 외=다음 검색")
+    lines.append("- 기본 시간칸 회색: (410,810) 취소 후 다음 예약 진행")
+    lines.append("- 하절기 추석 백업 시간칸 회색: (410,760) 취소 후 다음 예약 진행")
+    lines.append("- 회색 취소 클릭 실패/닫힘 미확인: ESC/X 정리 후 다음 예약 진행")
+    lines.append("- 기본·백업 모두 파랑/회색 미감지: 취소 좌표 (410,810), (410,760) 순으로 확인")
+    lines.append("- 시간칸 클릭 조건: 클릭 좌표의 예약 가능 RGB 색상 2회 확인; 클릭 뒤 선택 색상 RGB(207,10,103) 확인")
+    lines.append("- 다음단계 버튼: 기본 (520,810), 하절기 추석 백업 (520,760)")
     lines.append("- 시간칸 좌표(기본):")
     for key in sorted(time_positions.keys()):
         x, y = time_positions[key]
         lines.append(f"  {key}: ({x},{y})")
-    lines.append("- 시간칸 좌표(단축운영 백업):")
-    for key in sorted(short_time_positions.keys()):
-        x, y = short_time_positions[key]
+    lines.append("- 시간칸 좌표(하절기 추석 백업좌표):")
+    for key in sorted(summer_chuseok_backup_time_positions.keys()):
+        x, y = summer_chuseok_backup_time_positions[key]
         lines.append(f"  {key}: ({x},{y})")
     lines.append("")
     lines.append("4) 코트 단계")
@@ -5886,6 +6037,7 @@ list_repeat_count_var = tk.IntVar(value=10)
 reservation_click_repeat_count_var = tk.IntVar(value=10)
 
 status = tk.StringVar(value="대기 중")
+season_label_var = tk.StringVar(value="예약 조건 설정 - 예약 날짜를 선택하세요")
 
 click_x_var = tk.StringVar(value="800")
 click_y_var = tk.StringVar(value="250")
@@ -5998,7 +6150,9 @@ sync_offset_var.trace_add("write", on_schedule_setting_changed)
 
 
 
-ttk.Label(ui_content, text="예약 조건 설정").grid(row=4, column=0, columnspan=5)
+ttk.Label(ui_content, textvariable=season_label_var).grid(
+    row=4, column=0, columnspan=5
+)
 
 date_var = tk.StringVar()
 court_var = tk.StringVar()
@@ -6009,9 +6163,8 @@ date_listbox.grid(row=5, column=0, rowspan=5, padx=2, pady=2)
 
 time_listbox = tk.Listbox(ui_content, selectmode=tk.MULTIPLE, height=7, width=10, exportselection=False)
 time_listbox.grid(row=5, column=2, rowspan=5, padx=2, pady=2)
-for t in TIME_OPTIONS:
-    time_listbox.insert(tk.END, t)
 refresh_time_listbox_height()
+date_listbox.bind("<<ListboxSelect>>", refresh_seasonal_time_options)
 
 tk.Button(ui_content, text="전체", command=lambda: select_date_by_rule("all"), bg="#E3F2FD", activebackground="#BBDEFB", fg="black", font=("맑은 고딕", 9)).grid(row=5, column=1, padx=2, pady=1, sticky="ew")
 tk.Button(ui_content, text="주중", command=lambda: select_date_by_rule("weekday"), bg="#E3F2FD", activebackground="#BBDEFB", fg="black", font=("맑은 고딕", 9)).grid(row=6, column=1, padx=2, pady=1, sticky="ew")
@@ -6233,24 +6386,9 @@ calendar_auto_radio = ttk.Radiobutton(ui_content, text="달력 자동 클릭", v
 calendar_manual_radio.grid(row=15, column=0)
 calendar_auto_radio.grid(row=15, column=1)
 
-# 달력 모드 (5주/6주)
-calendar_mode_var = tk.StringVar(value="5week")
-
-def set_calendar_5week():
-    calendar_mode_var.set("5week")
-    with open(settings_path("calendar_settings.txt"), "w") as f:
-        f.write("5week")
-
-def set_calendar_6week():
-    calendar_mode_var.set("6week")
-    with open(settings_path("calendar_settings.txt"), "w") as f:
-        f.write("6week")
-
-calendar5_radio = ttk.Radiobutton(ui_content, text="달력 5주", variable=calendar_mode_var, value="5week", command=set_calendar_5week)
-calendar6_radio = ttk.Radiobutton(ui_content, text="달력 6주", variable=calendar_mode_var, value="6week", command=set_calendar_6week)
-
-calendar5_radio.grid(row=16, column=0)
-calendar6_radio.grid(row=16, column=1)
+ttk.Label(ui_content, text="달력 4/5/6주: 예약 날짜 기준 자동").grid(
+    row=16, column=0, columnspan=3
+)
 
 # 결제 모드
 mode_var = tk.StringVar(value="wait")
@@ -6402,7 +6540,7 @@ def save_ui_state():
         json.dump(data, f, ensure_ascii=False)
 
 def load_ui_state():
-    global active_delay_profile
+    global active_delay_profile, saved_time_selection
     if not os.path.exists(UI_STATE_FILE):
         return
 
@@ -6511,11 +6649,7 @@ def load_ui_state():
 
     selected_times = data.get("selected_times", [])
     if isinstance(selected_times, list):
-        selected_set = set(str(t) for t in selected_times)
-        time_listbox.selection_clear(0, tk.END)
-        for i in range(time_listbox.size()):
-            if time_listbox.get(i) in selected_set:
-                time_listbox.selection_set(i)
+        saved_time_selection = [str(t) for t in selected_times]
 
 # 자동 반복 상태 변수
 auto_repeat_enabled = tk.BooleanVar(value=False)
@@ -6674,16 +6808,6 @@ def load_profile_settings():
     for name, variable in get_delay_variables().items():
         variable.set(delay_profile_values[mode][name])
 
-def load_calendar_settings():
-    if not os.path.exists(settings_path("calendar_settings.txt")):
-        return
-    with open(settings_path("calendar_settings.txt"), "r") as f:
-        mode = f.read().strip()
-    if mode == "5week":
-        calendar_mode_var.set("5week")
-    elif mode == "6week":
-        calendar_mode_var.set("6week")
-
 def load_calendar_click_settings():
     if not os.path.exists(settings_path("calendar_click_settings.txt")):
         return
@@ -6709,7 +6833,6 @@ load_time_settings()
 load_repeat_time()
 load_repeat_settings()
 load_profile_settings()
-load_calendar_settings()
 load_calendar_click_settings()
 load_f2_settings()
 load_ui_state()
@@ -6723,6 +6846,7 @@ place_window_top_right()
 # 자동 반복 기능 (메인 루프 스케줄러)
 # ============================
 def run_auto_repeat_once():
+    global verified_calendar_month
     start_run_summary("run_auto_repeat_once")
     if f2_mode_var.get() == "manual":
         start_on_enter(pending_only=True)
@@ -6738,6 +6862,21 @@ def run_auto_repeat_once():
 
     if not focus_reservation_window():
         stop_all_automation("❌ 광명도시공사 창 인식 실패 - 자동 반복 중지")
+        print_run_summary_once("run_auto_repeat_once_end")
+        return
+
+    verified_calendar_month = None
+    pending = [
+        item for item in get_tree_items_sorted_by_id()
+        if "done" not in tree.item(item)["tags"]
+    ]
+    if not pending:
+        status.set("자동 반복 예약 대상이 없습니다")
+        print_run_summary_once("run_auto_repeat_once_end")
+        return
+    first_date = datetime.date.fromisoformat(str(tree.item(pending[0])["values"][1]))
+    if not wait_for_calendar_month(first_date.year, first_date.month):
+        stop_all_automation(f"❌ 달력 연·월 미확인 (목표 {first_date:%Y-%m}) - 자동 반복 중단")
         print_run_summary_once("run_auto_repeat_once_end")
         return
 
@@ -6763,13 +6902,13 @@ def run_auto_repeat_once():
         status.set(f"[자동 반복] {res['id']}번 예약 시작")
         root.update_idletasks()
 
-        y, m, d = map(int, res["date"].split("-"))
-        dx, dy = get_date_position(y, m, d)
-        if not safe_sleep(DATE_CLICK_BEFORE_CLICK_DELAY_SEC):
-            break
-        logged_date_click(res["date"], dx, dy, res["id"])
-        if not safe_sleep(calendar_delay_var.get()):
-            break
+        date_click_result = page_down_and_fix(res["date"], res["id"])
+        if date_click_result is None:
+            stop_all_automation("❌ 달력 확인 또는 날짜 클릭 준비 실패 - 자동 반복 중단")
+            print_run_summary_once("run_auto_repeat_once_end")
+            return
+        if date_click_result is False:
+            continue
 
         started_at = time.monotonic()
         try:
@@ -7062,6 +7201,7 @@ def esc_poll_tick():
         print("esc_poll_tick 오류:", e)
     finally:
         root.after(ESC_POLL_TICK_MS, esc_poll_tick)
+
 
 # 반복 폴링 시작
 root.after(0, window_diagnostic_cleanup_tick)
