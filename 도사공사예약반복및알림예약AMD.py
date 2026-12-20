@@ -1153,15 +1153,12 @@ def safe_click(x, y, before_click=None, after_click=None, action=None):
 
 def is_reservation_available(res):
     t = res["time"]
-    candidates = [time_positions.get(t), short_time_positions.get(t)]
-    for pos in candidates:
-        if not pos:
-            continue
-        tx, ty = pos
-        r, g, b = fast_pixel_strong(tx, ty)
-        if color_close(r, g, b, TARGET_COLOR, tol=15):
-            return True
-    return False
+    position = seasonal_time_position(res["date"], t)
+    if position is None:
+        return False
+    tx, ty = position
+    r, g, b = fast_pixel_strong(tx, ty)
+    return color_close(r, g, b, TARGET_COLOR, tol=15)
 
 def safe_press(key):
     if not safe_sleep(0):
@@ -1309,25 +1306,122 @@ def wait_for_next_reservation_transition():
 # ============================
 # 시간 / 코트 좌표
 # ============================
-time_positions = {
-    "06:00": (309, 471),
-    "08:00": (483, 466),
-    "10:00": (651, 472),
-    "12:00": (316, 568),
-    "14:00": (483, 565),
-    "16:00": (655, 568),
-    "18:00": (313, 665),
-    "20:00": (485, 668),
+WINTER_TIME_OPTIONS = (
+    "07:00", "09:00", "11:00", "13:00", "15:00", "17:00", "19:00",
+)
+SUMMER_TIME_OPTIONS = (
+    "06:00", "08:00", "10:00", "12:00", "14:00", "16:00", "18:00", "20:00",
+)
+SEASON_TIME_OPTIONS = {
+    "winter": WINTER_TIME_OPTIONS,
+    "summer": SUMMER_TIME_OPTIONS,
+}
+SEASONAL_TIME_POSITIONS = {
+    "winter": {
+        "07:00": (317, 465),
+        "09:00": (483, 466),
+        "11:00": (651, 472),
+        "13:00": (315, 566),
+        "15:00": (483, 565),
+        "17:00": (655, 568),
+        "19:00": (313, 672),
+    },
+    "summer": {
+        "06:00": (317, 465),
+        "08:00": (483, 466),
+        "10:00": (651, 472),
+        "12:00": (315, 566),
+        "14:00": (483, 565),
+        "16:00": (655, 568),
+        "18:00": (313, 672),
+        "20:00": (485, 668),
+    },
 }
 
-# 단축운영 시간표 좌표 (기본 시간표 감지 실패 시 백업으로 사용)
-short_time_positions = {
-    "08:00": (270, 543),
-    "10:00": (440, 543),
-    "12:00": (604, 541),
-    "14:00": (263, 642),
-    "16:00": (436, 641),
-}
+
+def season_for_date(date_value):
+    if isinstance(date_value, datetime.datetime):
+        month = date_value.month
+    elif isinstance(date_value, datetime.date):
+        month = date_value.month
+    else:
+        month = datetime.datetime.strptime(str(date_value), "%Y-%m-%d").month
+    return "winter" if month in (12, 1, 2) else "summer"
+
+
+def seasonal_times_for_date(date_value):
+    return SEASON_TIME_OPTIONS[season_for_date(date_value)]
+
+
+def seasonal_slot_time(date_value, slot_index):
+    options = seasonal_times_for_date(date_value)
+    if isinstance(slot_index, bool) or not isinstance(slot_index, int):
+        return None
+    return options[slot_index] if 0 <= slot_index < len(options) else None
+
+
+def seasonal_times_for_slots(date_value, slot_indices):
+    times = []
+    for index in slot_indices:
+        value = seasonal_slot_time(date_value, index)
+        if value is not None:
+            times.append(value)
+    return times
+
+
+def seasonal_time_position(date_value, time_text):
+    season = season_for_date(date_value)
+    return SEASONAL_TIME_POSITIONS[season].get(str(time_text))
+
+
+def seasonal_ui_date(selected_dates, available_dates, today=None):
+    if selected_dates:
+        return str(selected_dates[0])
+    if available_dates:
+        return str(available_dates[0])
+    return (today or datetime.date.today()).strftime("%Y-%m-%d")
+
+
+def preserved_time_slot_indices(indices, option_count):
+    return tuple(
+        index for index in indices
+        if isinstance(index, int) and not isinstance(index, bool)
+        and 0 <= index < option_count
+    )
+
+
+def time_matches_rule(time_text, rule):
+    hour = int(str(time_text).split(":")[0])
+    if rule == "all":
+        return True
+    if rule == "morning":
+        return hour < 12
+    if rule == "afternoon":
+        return 12 <= hour < 18
+    if rule == "night":
+        return hour >= 18
+    if rule == "10to16":
+        return 10 <= hour <= 16
+    return False
+
+
+def slot_indices_from_saved_times(saved_times, saved_indices=None):
+    if isinstance(saved_indices, list):
+        indices = []
+        for value in saved_indices:
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                indices.append(value)
+        if indices:
+            return tuple(dict.fromkeys(indices))
+    if not isinstance(saved_times, list):
+        return ()
+    indices = set()
+    for time_text in saved_times:
+        for options in SEASON_TIME_OPTIONS.values():
+            if str(time_text) in options:
+                indices.add(options.index(str(time_text)))
+                break
+    return tuple(sorted(indices))
 
 court_positions = {
     1: (279, 514), 2: (384, 515), 3: (484, 517), 4: (587, 513), 5: (692, 515),
@@ -1477,29 +1571,32 @@ def find_available_court(start_court):
 # ============================
 # 달력 좌표
 # ============================
-calendar_bounds = {
-    "5week": {"lt": (55, 225), "rb": (915, 775)},
-    "6week": {"lt": (55, 113), "rb": (915, 775)},
+CALENDAR_WEEKDAY_X = (100, 232, 364, 496, 628, 760, 892)
+CALENDAR_WEEK_ROW_Y = {
+    5: (285, 405, 525, 645, 765),
+    6: (165, 285, 405, 525, 645, 765),
 }
 
+def calendar_date_cell(year, month, day):
+    """Return (visible week count, row, Sunday-based weekday) for a valid date."""
+    first_day = datetime.date(year, month, 1)
+    target_day = datetime.date(year, month, day)
+    if month == 12:
+        next_month = datetime.date(year + 1, 1, 1)
+    else:
+        next_month = datetime.date(year, month + 1, 1)
+    days_in_month = (next_month - first_day).days
+    first_weekday = (first_day.weekday() + 1) % 7
+    needed_rows = (first_weekday + days_in_month + 6) // 7
+    week_count = 6 if needed_rows == 6 else 5
+    weekday = (target_day.weekday() + 1) % 7
+    row = (day + first_weekday - 1) // 7
+    return week_count, row, weekday
+
+
 def get_date_position(year, month, day):
-    mode = calendar_mode_var.get()
-    bounds = calendar_bounds[mode]
-    lt_x, lt_y = bounds["lt"]
-    rb_x, rb_y = bounds["rb"]
-    width = rb_x - lt_x
-    height = rb_y - lt_y
-    week_count = 5 if mode == "5week" else 6
-    cell_w = width / 7
-    cell_h = height / week_count
-    first_weekday = datetime.date(year, month, 1).weekday()
-    first_col = (first_weekday + 1) % 7
-    weekday = datetime.date(year, month, day).weekday()
-    col = (weekday + 1) % 7
-    row = (day + first_col - 1) // 7
-    click_x = lt_x + col * cell_w + cell_w / 2
-    click_y = lt_y + row * cell_h + cell_h / 2
-    return int(click_x), int(click_y)
+    week_count, row, weekday = calendar_date_cell(year, month, day)
+    return CALENDAR_WEEKDAY_X[weekday], CALENDAR_WEEK_ROW_Y[week_count][row]
 
 # ============================
 # F2 실행시간 관련
@@ -2493,58 +2590,36 @@ def color_close(r, g, b, target, tol=8):
     )
 
 
-def log_time_detection_debug(target_time):
+def log_time_detection_debug(target_time, date_value):
     """시간칸 감지 실패 원인 분석용 상세 로그."""
-    default_pos = time_positions.get(target_time)
-    backup_pos = short_time_positions.get(target_time)
-
-    if default_pos:
-        dx, dy = default_pos
-        dr, dg, db = fast_pixel_strong(dx, dy)
-        default_match, default_hits, default_total = color_match_area(
-            dx,
-            dy,
-            TIME_AVAILABLE_COLORS,
-            tol=18,
-            radius=1,
-            min_hits=2,
-            use_strong=True,
-            hsv_targets=TIME_AVAILABLE_HSV_COLORS,
-            h_tol=20.0,
-            s_tol=0.35,
-            v_tol=0.35,
-        )
+    season = season_for_date(date_value)
+    position = seasonal_time_position(date_value, target_time)
+    if position is None:
         print(
-            f"[TIME-DEBUG] 기본표 {target_time} ({dx},{dy}) "
-            f"RGB=({dr},{dg},{db}) TARGETS={TIME_AVAILABLE_COLORS} "
-            f"tol=18 area={default_hits}/{default_total} match={default_match}"
+            f"[TIME-DEBUG] season={season} date={date_value} "
+            f"time={target_time} coord=missing"
         )
-    else:
-        print(f"[TIME-DEBUG] 기본표 {target_time} 좌표 없음")
-
-    if backup_pos:
-        bx, by = backup_pos
-        br, bg, bb = fast_pixel(bx, by)
-        backup_match, backup_hits, backup_total = color_match_area(
-            bx,
-            by,
-            TIME_AVAILABLE_COLORS,
-            tol=20,
-            radius=1,
-            min_hits=2,
-            use_strong=False,
-            hsv_targets=TIME_AVAILABLE_HSV_COLORS,
-            h_tol=22.0,
-            s_tol=0.40,
-            v_tol=0.40,
-        )
-        print(
-            f"[TIME-DEBUG] 백업표 {target_time} ({bx},{by}) "
-            f"RGB=({br},{bg},{bb}) TARGETS={TIME_AVAILABLE_COLORS} "
-            f"tol=20 area={backup_hits}/{backup_total} match={backup_match}"
-        )
-    else:
-        print(f"[TIME-DEBUG] 백업표 {target_time} 좌표 없음")
+        return
+    x, y = position
+    r, g, b = fast_pixel_strong(x, y)
+    matched, hits, total = color_match_area(
+        x,
+        y,
+        TIME_AVAILABLE_COLORS,
+        tol=18,
+        radius=1,
+        min_hits=2,
+        use_strong=True,
+        hsv_targets=TIME_AVAILABLE_HSV_COLORS,
+        h_tol=20.0,
+        s_tol=0.35,
+        v_tol=0.35,
+    )
+    print(
+        f"[TIME-DEBUG] season={season} date={date_value} time={target_time} "
+        f"coord=({x},{y}) RGB=({r},{g},{b}) "
+        f"TARGETS={TIME_AVAILABLE_COLORS} area={hits}/{total} match={matched}"
+    )
 
 def click_and_confirm_selection(x, y, timeout=0.5, selected_color=SELECTED_COLOR,
                                 skip_if_selected=False, before_click=None, label="selection",
@@ -2675,95 +2750,48 @@ def wait_payment_result(timeout=2.0, transition_log=None):
     return "UNKNOWN"
 
 
-def detect_time_slot_position(target_time):
-    """기본/백업 시간표에서 target_time 좌표를 감지해 반환한다."""
-    selected_pos = None
-    selected_source = None
+def detect_time_slot_position(target_time, date_value):
+    """Detect availability at the coordinate belonging to the reservation date's season."""
+    season = season_for_date(date_value)
+    selected_pos = seasonal_time_position(date_value, target_time)
+    if selected_pos is None:
+        print(
+            f"[TIME-SEASON-MISMATCH] date={date_value} season={season} "
+            f"time={target_time} allowed={SEASON_TIME_OPTIONS[season]}"
+        )
+        return None, None
+
     fast_mode = IMMEDIATE_ADVANCE_AFTER_OPEN
     sample_count = 1 if fast_mode else 2
     required = 1
-    default_radius = 0 if fast_mode else 1
-    default_min_hits = 1 if fast_mode else 2
-    default_use_strong = False if fast_mode else True
-    backup_radius = 0 if fast_mode else 1
-    backup_min_hits = 1 if fast_mode else 2
-
-    default_pos = time_positions.get(target_time)
-    if default_pos:
-        tx, ty = default_pos
-        matched, hits, total, sample = temporal_color_confirm_details(
-            sample_count=sample_count,
-            required=required,
-            interval=0.0,
-            x=tx,
-            y=ty,
-            targets=TIME_AVAILABLE_COLORS,
-            tol=18,
-            radius=default_radius,
-            min_hits=default_min_hits,
-            use_strong=default_use_strong,
-            hsv_targets=TIME_AVAILABLE_HSV_COLORS,
-            h_tol=20.0,
-            s_tol=0.35,
-            v_tol=0.35,
-        )
-        dr, dg, db = fast_pixel_strong(tx, ty)
-        log_color_detection(
-            "time-slot-default", matched, coords=(tx, ty), rgb=(dr, dg, db),
-            target=TIME_AVAILABLE_COLORS,
-            detail=(
-                f"time={target_time} hits={hits}/{total} sample={sample}/{sample_count} "
-                f"mode={'fast' if fast_mode else 'safe'}"
-            ),
-        )
-        if matched:
-            selected_pos = (tx, ty)
-            selected_source = "default"
-    else:
-        log_color_detection(
-            "time-slot-default", False, target=TIME_AVAILABLE_COLORS,
-            detail=f"time={target_time} coord=missing",
-        )
-
-    if selected_pos is None:
-        backup_pos = short_time_positions.get(target_time)
-        if backup_pos:
-            tx, ty = backup_pos
-            matched, hits, total, sample = temporal_color_confirm_details(
-                sample_count=sample_count,
-                required=required,
-                interval=0.0,
-                x=tx,
-                y=ty,
-                targets=TIME_AVAILABLE_COLORS,
-                tol=20,
-                radius=backup_radius,
-                min_hits=backup_min_hits,
-                use_strong=False,
-                hsv_targets=TIME_AVAILABLE_HSV_COLORS,
-                h_tol=22.0,
-                s_tol=0.40,
-                v_tol=0.40,
-            )
-            br, bg, bb = fast_pixel(tx, ty)
-            log_color_detection(
-                "time-slot-backup", matched, coords=(tx, ty), rgb=(br, bg, bb),
-                target=TIME_AVAILABLE_COLORS,
-                detail=(
-                    f"time={target_time} hits={hits}/{total} sample={sample}/{sample_count} "
-                    f"mode={'fast' if fast_mode else 'safe'}"
-                ),
-            )
-            if matched:
-                selected_pos = (tx, ty)
-                selected_source = "backup"
-        else:
-            log_color_detection(
-                "time-slot-backup", False, target=TIME_AVAILABLE_COLORS,
-                detail=f"time={target_time} coord=missing",
-            )
-
-    return selected_pos, selected_source
+    tx, ty = selected_pos
+    matched, hits, total, sample = temporal_color_confirm_details(
+        sample_count=sample_count,
+        required=required,
+        interval=0.0,
+        x=tx,
+        y=ty,
+        targets=TIME_AVAILABLE_COLORS,
+        tol=18,
+        radius=0 if fast_mode else 1,
+        min_hits=1 if fast_mode else 2,
+        use_strong=not fast_mode,
+        hsv_targets=TIME_AVAILABLE_HSV_COLORS,
+        h_tol=20.0,
+        s_tol=0.35,
+        v_tol=0.35,
+    )
+    r, g, b = fast_pixel_strong(tx, ty)
+    log_color_detection(
+        "time-slot-seasonal", matched, coords=(tx, ty), rgb=(r, g, b),
+        target=TIME_AVAILABLE_COLORS,
+        detail=(
+            f"date={date_value} season={season} time={target_time} "
+            f"hits={hits}/{total} sample={sample}/{sample_count} "
+            f"mode={'fast' if fast_mode else 'safe'}"
+        ),
+    )
+    return (selected_pos, "seasonal") if matched else (None, None)
 
 def confirm_time_slot_before_click(x, y):
     """Require the actual click point to match an available color in both samples."""
@@ -2866,11 +2894,13 @@ def run_reservation(res, time_window_confirmed=False):
                     return "STOP"
                 return NEXT_RESERVATION_AFTER_ESC
 
-            selected_pos, selected_source = detect_time_slot_position(res["time"])
+            selected_pos, selected_source = detect_time_slot_position(
+                res["time"], res["date"]
+            )
 
             if selected_pos is None:
-                print("❌ 기본/백업 시간칸 모두 감지 실패 → 취소 좌표 클릭 후 다음 예약")
-                log_time_detection_debug(res["time"])
+                print("❌ 해당 계절의 시간칸 예약가능 색상 미감지 → 취소 좌표 클릭 후 다음 예약")
+                log_time_detection_debug(res["time"], res["date"])
                 mark_stage("time", False)
                 if not cancel_time_window_by_coordinates_and_continue():
                     return "STOP"
@@ -2892,17 +2922,9 @@ def run_reservation(res, time_window_confirmed=False):
                 if not close_time_window_by_click_and_continue():
                     return "STOP"
                 return NEXT_RESERVATION_AFTER_ESC
-            if selected_source == "backup":
-                if BACKUP_TIME_NEXT_CLICK_DELAY_SEC > 0:
-                    if not safe_sleep(BACKUP_TIME_NEXT_CLICK_DELAY_SEC):
-                        return "STOP"
-                time_click = lambda after_click: safe_click(
-                    520, 760, after_click=after_click
-                )
-            else:
-                time_click = lambda after_click: safe_click(
-                    520, 810, after_click=after_click
-                )
+            time_click = lambda after_click: safe_click(
+                520, 810, after_click=after_click
+            )
             if not click_and_wait_for_window_transition(
                 stage="time",
                 close_stage="time-window-close",
@@ -4229,7 +4251,7 @@ def run_reservation_items(
 # CRUD + UI + 메인 루프
 # ============================
 reservations = []
-TIME_OPTIONS = ["06:00", "08:00", "10:00", "12:00", "14:00", "16:00", "18:00", "20:00"]
+TIME_OPTIONS = SUMMER_TIME_OPTIONS
 
 def get_selected_dates_from_ui():
     indices = date_listbox.curselection()
@@ -4242,6 +4264,44 @@ def get_selected_times_from_ui():
     if indices:
         return [time_listbox.get(i) for i in indices]
     return []
+
+def get_selected_time_slot_indices():
+    return tuple(int(index) for index in time_listbox.curselection())
+
+def get_time_options_for_ui():
+    selected_dates = get_selected_dates_from_ui()
+    available_dates = [
+        date_listbox.get(index) for index in range(date_listbox.size())
+    ]
+    date_value = seasonal_ui_date(selected_dates, available_dates)
+    return date_value, seasonal_times_for_date(date_value)
+
+def refresh_time_options_for_ui(selected_indices=None, saved_times=None):
+    if selected_indices is None:
+        selected_indices = get_selected_time_slot_indices()
+    elif saved_times is not None:
+        selected_indices = slot_indices_from_saved_times(saved_times, selected_indices)
+
+    _date_value, options = get_time_options_for_ui()
+    selected_indices = preserved_time_slot_indices(selected_indices, len(options))
+    time_listbox.delete(0, tk.END)
+    for index, time_text in enumerate(options):
+        time_listbox.insert(tk.END, time_text)
+        if index in selected_indices:
+            time_listbox.selection_set(index)
+    refresh_time_listbox_height()
+    return selected_indices
+
+def persist_time_selection():
+    if "save_ui_state" in globals():
+        save_ui_state()
+
+def on_date_selection_changed(_event=None):
+    refresh_time_options_for_ui()
+    persist_time_selection()
+
+def on_time_selection_changed(_event=None):
+    persist_time_selection()
 
 def refresh_date_listbox_height(min_rows=7, max_rows=31):
     rows = date_listbox.size()
@@ -4259,12 +4319,16 @@ def add_date_to_list(date_text):
     existing = [date_listbox.get(i) for i in range(date_listbox.size())]
     if date_text in existing:
         return
+    selected_dates = set(get_selected_dates_from_ui())
     existing.append(date_text)
     existing.sort()
     date_listbox.delete(0, tk.END)
-    for d in existing:
+    for index, d in enumerate(existing):
         date_listbox.insert(tk.END, d)
+        if d in selected_dates:
+            date_listbox.selection_set(index)
     refresh_date_listbox_height()
+    on_date_selection_changed()
 
 def remove_selected_dates():
     indices = list(date_listbox.curselection())
@@ -4274,15 +4338,18 @@ def remove_selected_dates():
     for i in reversed(indices):
         date_listbox.delete(i)
     refresh_date_listbox_height()
+    on_date_selection_changed()
     status.set("선택한 날짜를 제거했습니다")
 
 def clear_date_list():
     date_listbox.delete(0, tk.END)
     refresh_date_listbox_height()
+    on_date_selection_changed()
     status.set("날짜 리스트를 초기화했습니다")
 
 def clear_date_selection():
     date_listbox.selection_clear(0, tk.END)
+    on_date_selection_changed()
     status.set("날짜 선택을 해제했습니다")
 
 def fill_date_list(start_date=None, days=20):
@@ -4293,6 +4360,7 @@ def fill_date_list(start_date=None, days=20):
         d = start_date + datetime.timedelta(days=i)
         date_listbox.insert(tk.END, d.strftime("%Y-%m-%d"))
     refresh_date_listbox_height()
+    on_date_selection_changed()
 
 def fill_date_list_until_day(total_days=17):
     # 당일을 1일로 계산해서 total_days 만큼만 표시
@@ -4302,6 +4370,7 @@ def fill_date_list_until_day(total_days=17):
         d = today + datetime.timedelta(days=i)
         date_listbox.insert(tk.END, d.strftime("%Y-%m-%d"))
     refresh_date_listbox_height()
+    on_date_selection_changed()
 
 def select_date_by_rule(rule):
     date_listbox.selection_clear(0, tk.END)
@@ -4322,6 +4391,7 @@ def select_date_by_rule(rule):
 
         if ok:
             date_listbox.selection_set(i)
+    on_date_selection_changed()
 
 def set_next_month_dates(days=8):
     today = datetime.date.today()
@@ -4333,41 +4403,38 @@ def set_next_month_dates(days=8):
 def select_time_by_rule(rule):
     time_listbox.selection_clear(0, tk.END)
     for i in range(time_listbox.size()):
-        t = time_listbox.get(i)
-        hour = int(t.split(":")[0])
-
-        ok = False
-        if rule == "all":
-            ok = True
-        elif rule == "morning":
-            ok = hour < 12
-        elif rule == "afternoon":
-            ok = 12 <= hour < 18
-        elif rule == "night":
-            ok = hour >= 18
-        elif rule == "10to16":
-            ok = 10 <= hour <= 16
-
-        if ok:
+        if time_matches_rule(time_listbox.get(i), rule):
             time_listbox.selection_set(i)
+    persist_time_selection()
 
 def add_reservation():
     global next_auto_run_at, added_cooldown_until, auto_repeat_armed
     dates = get_selected_dates_from_ui()
-    times = get_selected_times_from_ui()
+    selected_slot_indices = get_selected_time_slot_indices()
     # 코트/인원을 선택하지 않으면 "전체"와 동일하게 모든 값을 대상으로 한다.
     courts = [court_var.get()] if court_var.get() else list(court_cb["values"])
     peoples = [people_var.get()] if people_var.get() else list(people_cb["values"])
 
-    if not (dates and times and courts and peoples):
+    if not (dates and selected_slot_indices and courts and peoples):
         status.set("날짜/시간/코트/인원을 모두 선택하세요")
         return
 
     next_id = len(tree.get_children()) + 1
     added_count = 0
+    skipped_slot_count = 0
+    winter_omitted_slots = sorted(
+        index for index in selected_slot_indices if index >= len(WINTER_TIME_OPTIONS)
+    )
 
     for d in dates:
-        for t in times:
+        date_times = seasonal_times_for_slots(d, selected_slot_indices)
+        skipped_slot_count += len(selected_slot_indices) - len(date_times)
+        if not date_times:
+            print(
+                f"[RESERVATION-ADD-SKIP] date={d} season={season_for_date(d)} "
+                f"slots={selected_slot_indices} no valid slots"
+            )
+        for t in date_times:
             for c in courts:
                 for p in peoples:
                     tree.insert("", "end", values=(next_id, d, t, c, p))
@@ -4381,16 +4448,27 @@ def add_reservation():
                     next_id += 1
                     added_count += 1
 
+    if not added_count:
+        status.set("선택한 시간 슬롯에 해당 날짜의 계절 시간이 없습니다")
+        return
+
     if f2_mode_var.get() == "manual" and is_auto_repeat_on():
         repeat_seconds = get_repeat_wait_seconds()
         added_cooldown_until = time.time() + repeat_seconds
         next_auto_run_at = added_cooldown_until
         auto_repeat_armed = True
 
+    skipped_message = (
+        f" (동절기 날짜에서 제외된 {', '.join(str(index + 1) for index in winter_omitted_slots)}번 슬롯)"
+        if skipped_slot_count else ""
+    )
     if f2_mode_var.get() == "manual" and is_auto_repeat_on():
-        status.set(f"예약 {added_count}건 추가됨 - {repeat_seconds}초 후 미완료 예약 실행")
+        status.set(
+            f"예약 {added_count}건 추가됨{skipped_message} "
+            f"- {repeat_seconds}초 후 미완료 예약 실행"
+        )
     else:
-        status.set(f"예약 {added_count}건 추가됨")
+        status.set(f"예약 {added_count}건 추가됨{skipped_message}")
 
 def modify_reservation():
     selected = tree.selection()
@@ -4402,9 +4480,16 @@ def modify_reservation():
     values = tree.item(item)["values"]
 
     date_sel = get_selected_dates_from_ui()
-    time_sel = get_selected_times_from_ui()
     d = date_sel[0] if date_sel else values[1]
-    t = time_sel[0] if time_sel else values[2]
+    selected_slot_indices = get_selected_time_slot_indices()
+    if selected_slot_indices:
+        t = seasonal_slot_time(d, selected_slot_indices[0])
+        if t is None:
+            status.set(f"선택한 슬롯은 {season_for_date(d)} 날짜 시간표에 없습니다")
+            return
+    else:
+        time_sel = get_selected_times_from_ui()
+        t = time_sel[0] if time_sel else values[2]
     c = court_var.get()
     p = people_var.get()
 
@@ -4530,9 +4615,10 @@ def build_process_coordinate_summary_text():
     lines.append(f"- F5 전 대기: {REFRESH_PRE_F5_DELAY_SEC:.2f}초")
     lines.append("")
     lines.append("2) 달력 단계")
-    lines.append(f"- 5주 달력 경계: LT{calendar_bounds['5week']['lt']} ~ RB{calendar_bounds['5week']['rb']}")
-    lines.append(f"- 6주 달력 경계: LT{calendar_bounds['6week']['lt']} ~ RB{calendar_bounds['6week']['rb']}")
-    lines.append("- 날짜 클릭 좌표: 위 경계 기반 계산(get_date_position)")
+    lines.append(f"- 5주 달력 행 좌표: {CALENDAR_WEEK_ROW_Y[5]}")
+    lines.append(f"- 6주 달력 행 좌표: {CALENDAR_WEEK_ROW_Y[6]}")
+    lines.append(f"- 달력 열 좌표(일~토): {CALENDAR_WEEKDAY_X}")
+    lines.append("- 날짜 클릭 좌표: 날짜의 월/연도에서 표시 주수를 자동 판별(get_date_position)")
     lines.append("")
     lines.append("3) 시간 단계")
     lines.append(f"- 시간창 열림 마커: {format_points(TIME_WINDOW_MARKERS)}")
@@ -4546,13 +4632,13 @@ def build_process_coordinate_summary_text():
     lines.append("- 기본/백업 시간칸 모두 미감지: 취소 좌표 (410,810), (410,760) 순으로 클릭 후 닫힘 확인")
     lines.append("- 취소 좌표로 시간창이 닫히지 않으면 다음 예약 클릭 없이 중단")
     lines.append("- 다음단계 버튼: 기본 (520,810), 단축운영 백업 (520,760)")
-    lines.append("- 시간칸 좌표(기본):")
-    for key in sorted(time_positions.keys()):
-        x, y = time_positions[key]
+    lines.append("- 시간칸 좌표(동절기):")
+    for key in WINTER_TIME_OPTIONS:
+        x, y = SEASONAL_TIME_POSITIONS["winter"][key]
         lines.append(f"  {key}: ({x},{y})")
-    lines.append("- 시간칸 좌표(단축운영 백업):")
-    for key in sorted(short_time_positions.keys()):
-        x, y = short_time_positions[key]
+    lines.append("- 시간칸 좌표(하절기):")
+    for key in SUMMER_TIME_OPTIONS:
+        x, y = SEASONAL_TIME_POSITIONS["summer"][key]
         lines.append(f"  {key}: ({x},{y})")
     lines.append("")
     lines.append("4) 코트 단계")
@@ -4886,9 +4972,11 @@ date_listbox.grid(row=5, column=0, rowspan=5, padx=2, pady=2)
 
 time_listbox = tk.Listbox(root, selectmode=tk.MULTIPLE, height=7, width=10, exportselection=False)
 time_listbox.grid(row=5, column=2, rowspan=5, padx=2, pady=2)
-for t in TIME_OPTIONS:
+for t in seasonal_times_for_date(datetime.date.today()):
     time_listbox.insert(tk.END, t)
 refresh_time_listbox_height()
+date_listbox.bind("<<ListboxSelect>>", on_date_selection_changed)
+time_listbox.bind("<<ListboxSelect>>", on_time_selection_changed)
 
 tk.Button(root, text="전체", command=lambda: select_date_by_rule("all"), bg="#E3F2FD", activebackground="#BBDEFB", fg="black", font=("맑은 고딕", 9)).grid(row=5, column=1, padx=2, pady=1, sticky="ew")
 tk.Button(root, text="주중", command=lambda: select_date_by_rule("weekday"), bg="#E3F2FD", activebackground="#BBDEFB", fg="black", font=("맑은 고딕", 9)).grid(row=6, column=1, padx=2, pady=1, sticky="ew")
@@ -5110,25 +5198,6 @@ calendar_auto_radio = ttk.Radiobutton(root, text="달력 자동 클릭", variabl
 calendar_manual_radio.grid(row=15, column=0)
 calendar_auto_radio.grid(row=15, column=1)
 
-# 달력 모드 (5주/6주)
-calendar_mode_var = tk.StringVar(value="5week")
-
-def set_calendar_5week():
-    calendar_mode_var.set("5week")
-    with open(settings_path("calendar_settings.txt"), "w") as f:
-        f.write("5week")
-
-def set_calendar_6week():
-    calendar_mode_var.set("6week")
-    with open(settings_path("calendar_settings.txt"), "w") as f:
-        f.write("6week")
-
-calendar5_radio = ttk.Radiobutton(root, text="달력 5주", variable=calendar_mode_var, value="5week", command=set_calendar_5week)
-calendar6_radio = ttk.Radiobutton(root, text="달력 6주", variable=calendar_mode_var, value="6week", command=set_calendar_6week)
-
-calendar5_radio.grid(row=16, column=0)
-calendar6_radio.grid(row=16, column=1)
-
 # 결제 모드
 mode_var = tk.StringVar(value="wait")
 
@@ -5253,6 +5322,7 @@ def save_ui_state():
         "sync_offset": sync_offset_var.get(),
         "refresh_stop_offset": refresh_stop_offset_var.get(),
         "selected_times": get_selected_times_from_ui(),
+        "selected_time_slots": list(get_selected_time_slot_indices()),
         "court": court_var.get(),
         "people": people_var.get(),
         "repeat_time": repeat_time_var.get(),
@@ -5379,12 +5449,14 @@ def load_ui_state():
             pass
 
     selected_times = data.get("selected_times", [])
-    if isinstance(selected_times, list):
-        selected_set = set(str(t) for t in selected_times)
-        time_listbox.selection_clear(0, tk.END)
-        for i in range(time_listbox.size()):
-            if time_listbox.get(i) in selected_set:
-                time_listbox.selection_set(i)
+    saved_slot_indices = slot_indices_from_saved_times(
+        selected_times,
+        data.get("selected_time_slots"),
+    )
+    restored_slots = refresh_time_options_for_ui(saved_slot_indices)
+    time_listbox.selection_clear(0, tk.END)
+    for index in restored_slots:
+        time_listbox.selection_set(index)
 
 # 자동 반복 상태 변수
 auto_repeat_enabled = tk.BooleanVar(value=False)
@@ -5554,14 +5626,8 @@ def load_profile_settings():
         variable.set(delay_profile_values[mode][name])
 
 def load_calendar_settings():
-    if not os.path.exists(settings_path("calendar_settings.txt")):
-        return
-    with open(settings_path("calendar_settings.txt"), "r") as f:
-        mode = f.read().strip()
-    if mode == "5week":
-        calendar_mode_var.set("5week")
-    elif mode == "6week":
-        calendar_mode_var.set("6week")
+    """Keep the legacy startup hook while ignoring obsolete manual week settings."""
+    return
 
 def load_calendar_click_settings():
     if not os.path.exists(settings_path("calendar_click_settings.txt")):
