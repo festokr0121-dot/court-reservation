@@ -143,8 +143,7 @@ USAGE_TYPE_SELECTED_MARKERS = [
     (559, 568),
 ]
 PEOPLE_WINDOW_MARKERS = [
-    (495, 940),
-    (572, 940),
+    (498, 1003),
 ]
 PEOPLE_WINDOW_MARKER_REQUIRED_HITS = 1
 POPUP_ESC_INTERVAL_SEC = 0.1
@@ -3581,11 +3580,11 @@ def run_reservation(res, time_window_confirmed=False, monitor_manual_stall=False
                 print(f"[PEOPLE-DEBUG] markers=[{get_people_marker_debug()}]")
                 mark_stage("people", False)
                 return close_failed_window_and_skip("people")
-            pr, pg, pb = fast_pixel(495, 940)
+            pr, pg, pb = fast_pixel(498, 1003)
             people_open_now = detect_people_window_open()
             people_test_log(
                 "[TEST-PEOPLE][1] 인원창 열림 감지 성공 "
-                f"coord=(495,940) rgb=({pr},{pg},{pb}) people_open={people_open_now} markers=[{get_people_marker_debug()}]"
+                f"coord=(498,1003) rgb=({pr},{pg},{pb}) people_open={people_open_now} markers=[{get_people_marker_debug()}]"
             )
 
             # 요청한 고정 순서:
@@ -3593,7 +3592,7 @@ def run_reservation(res, time_window_confirmed=False, monitor_manual_stall=False
             # 2) ENTER
             # 3) 현재 예약 항목의 인원값 입력
             # 4) ENTER
-            # 5) 다음단계 클릭 ([엔터 기록] 좌표: 530,945)
+            # 5) 다음단계 클릭 ([엔터 기록] 좌표: 530,1003)
             if emergency_stop:
                 return "STOP"
 
@@ -3649,22 +3648,22 @@ def run_reservation(res, time_window_confirmed=False, monitor_manual_stall=False
                     detect_payment_window_open() and not detect_people_window_open()
                 ),
                 click_action=lambda after_click: safe_click(
-                    530, 945, after_click=after_click
+                    530, 1003, after_click=after_click
                 ),
                 close_debug=get_people_marker_debug,
                 timeout=PEOPLE_NEXT_STEP_MARKER_TIMEOUT_SEC,
             ):
                 if emergency_stop:
                     return "STOP"
-                print("❌ [TEST-PEOPLE][7] 다음단계 전환 실패 coord=(530,945)")
+                print("❌ [TEST-PEOPLE][7] 다음단계 전환 실패 coord=(530,1003)")
                 mark_stage("people", False)
                 return "NEXT_RESERVATION"
-            people_test_log("[TEST-PEOPLE][7] 다음단계 클릭 성공 coord=(530,945)")
-            pr, pg, pb = fast_pixel(495, 940)
+            people_test_log("[TEST-PEOPLE][7] 다음단계 클릭 성공 coord=(530,1003)")
+            pr, pg, pb = fast_pixel(498, 1003)
             people_open_now = detect_people_window_open()
             people_test_log(
                 "[TEST-PEOPLE][8] 인원창 닫힘 감지 성공 "
-                f"coord=(495,940) rgb=({pr},{pg},{pb}) people_open={people_open_now} markers=[{get_people_marker_debug()}]"
+                f"coord=(498,1003) rgb=({pr},{pg},{pb}) people_open={people_open_now} markers=[{get_people_marker_debug()}]"
             )
 
             mark_stage("people", True)
@@ -3679,8 +3678,7 @@ def run_reservation(res, time_window_confirmed=False, monitor_manual_stall=False
             if not wait_for_payment_window(timeout=PAYMENT_WINDOW_OPEN_TIMEOUT_SEC):
                 pr, pg, pb = fast_pixel_strong(492, 899)
                 qr, qg, qb = fast_pixel_strong(574, 893)
-                hr, hg, hb = fast_pixel_strong(495, 940)
-                nr, ng, nb = fast_pixel_strong(572, 940)
+                hr, hg, hb = fast_pixel_strong(498, 1003)
                 payment_open, people_open = get_window_open_flags()
                 marker_debug = get_payment_marker_debug()
                 people_marker_debug = get_people_marker_debug()
@@ -3689,8 +3687,7 @@ def run_reservation(res, time_window_confirmed=False, monitor_manual_stall=False
                     f"payment_open={payment_open} people_open={people_open} "
                     f"payCoord=(492,899) payRGB=({pr},{pg},{pb}) "
                     f"payCoord2=(574,893) payRGB2=({qr},{qg},{qb}) "
-                    f"peopleCoord=(495,940) peopleRGB=({hr},{hg},{hb}) "
-                    f"peopleCoord2=(572,940) peopleRGB2=({nr},{ng},{nb}) "
+                    f"peopleCoord=(498,1003) peopleRGB=({hr},{hg},{hb}) "
                     f"paymentMarkers=[{marker_debug}] peopleMarkers=[{people_marker_debug}]"
                 )
                 mark_stage("payment", False)
@@ -3802,18 +3799,32 @@ def run_selected():
         "people": int(values[4]),
     }
 
-    if calendar_click_mode.get() == "auto":
-        verified_calendar_month = None
+    verified_calendar_month = None
+    try:
         date = datetime.date.fromisoformat(str(res["date"]))
-        if not wait_for_calendar_month(date.year, date.month):
-            status.set(f"❌ 달력 연·월 미확인 (목표 {date:%Y-%m}) - 선택 예약 중단")
-            running = False
-            print_run_summary_once("run_selected_end")
-            return
-        if page_down_and_fix(res["date"], res["id"]) is not True:
-            running = False
-            print_run_summary_once("run_selected_end")
-            return
+    except ValueError:
+        status.set(f"❌ 예약 날짜 형식 오류 ({res['date']}) - 선택 예약 중단")
+        running = False
+        print_run_summary_once("run_selected_end")
+        return
+    dx, dy = get_date_position(date.year, date.month, date.day)
+    print(
+        f"[SELECTED-DATE] date={date:%Y-%m-%d} coord=({dx},{dy}) "
+        "calendar-month-unverified"
+    )
+    if not safe_sleep(DATE_CLICK_PREP_DELAY_SEC):
+        running = False
+        print_run_summary_once("run_selected_end")
+        return
+    if not safe_sleep(DATE_CLICK_BEFORE_CLICK_DELAY_SEC):
+        running = False
+        print_run_summary_once("run_selected_end")
+        return
+    logged_date_click(str(res["date"]), dx, dy, res["id"])
+    if not safe_sleep(calendar_delay_var.get()):
+        running = False
+        print_run_summary_once("run_selected_end")
+        return
 
     status.set(f"{res['id']}번 예약 시작 ({res['date']} {res['time']})")
     started_at = time.monotonic()
@@ -5827,7 +5838,7 @@ def build_process_coordinate_summary_text():
     lines.append(f"- 인원창 열림 대기: {PEOPLE_WINDOW_OPEN_TIMEOUT_SEC:.2f}초")
     lines.append(f"- 인원창 닫힘 대기: {PEOPLE_NEXT_STEP_MARKER_TIMEOUT_SEC:.2f}초")
     lines.append("- 입력칸 클릭: (453,520)")
-    lines.append("- 다음단계 버튼: (530,945) [엔터 기록]")
+    lines.append("- 다음단계 버튼: (530,1003) [엔터 기록]")
     lines.append("")
     lines.append("7) 결제 단계")
     lines.append(f"- 결제창 열림 마커: {format_points(PAYMENT_WINDOW_MARKERS)}")
