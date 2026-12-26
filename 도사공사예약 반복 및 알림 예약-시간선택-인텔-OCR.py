@@ -3885,6 +3885,25 @@ def run_reservation(res, time_window_confirmed=False, monitor_manual_stall=False
 # ============================
 # 선택 예약 실행
 # ============================
+def click_selected_reservation_date(res):
+    try:
+        date = datetime.date.fromisoformat(str(res["date"]))
+    except ValueError:
+        status.set(f"❌ 예약 날짜 형식 오류 ({res['date']}) - 예약 중단")
+        return False
+    dx, dy = get_date_position(date.year, date.month, date.day)
+    print(
+        f"[SELECTED-DATE] date={date:%Y-%m-%d} coord=({dx},{dy}) "
+        "calendar-month-unverified"
+    )
+    if not safe_sleep(DATE_CLICK_PREP_DELAY_SEC):
+        return False
+    if not safe_sleep(DATE_CLICK_BEFORE_CLICK_DELAY_SEC):
+        return False
+    logged_date_click(str(res["date"]), dx, dy, res["id"])
+    return safe_sleep(calendar_delay_var.get())
+
+
 def run_selected():
     global emergency_stop, running, next_auto_run_at, auto_repeat_armed, added_cooldown_until, pause_requested, verified_calendar_month
 
@@ -3923,28 +3942,7 @@ def run_selected():
     }
 
     verified_calendar_month = None
-    try:
-        date = datetime.date.fromisoformat(str(res["date"]))
-    except ValueError:
-        status.set(f"❌ 예약 날짜 형식 오류 ({res['date']}) - 선택 예약 중단")
-        running = False
-        print_run_summary_once("run_selected_end")
-        return
-    dx, dy = get_date_position(date.year, date.month, date.day)
-    print(
-        f"[SELECTED-DATE] date={date:%Y-%m-%d} coord=({dx},{dy}) "
-        "calendar-month-unverified"
-    )
-    if not safe_sleep(DATE_CLICK_PREP_DELAY_SEC):
-        running = False
-        print_run_summary_once("run_selected_end")
-        return
-    if not safe_sleep(DATE_CLICK_BEFORE_CLICK_DELAY_SEC):
-        running = False
-        print_run_summary_once("run_selected_end")
-        return
-    logged_date_click(str(res["date"]), dx, dy, res["id"])
-    if not safe_sleep(calendar_delay_var.get()):
+    if not click_selected_reservation_date(res):
         running = False
         print_run_summary_once("run_selected_end")
         return
@@ -6094,9 +6092,111 @@ tk.Button(
     fg="black",
     activebackground="#FFEE58",
     font=("맑은 고딕", 10, "bold"),
-    width=16,
+    width=14,
     height=1
-).grid(row=12, column=3, columnspan=2, padx=2, pady=2)
+).grid(row=12, column=3, padx=2, pady=2, sticky="ew")
+
+
+def run_pending_reservations():
+    """현재 달력에서 미완료 예약만 순차 실행한다."""
+    global running, emergency_stop, next_auto_run_at, auto_repeat_armed, added_cooldown_until, pause_requested, verified_calendar_month
+
+    if running or auto_repeat_running or _reservation_activity:
+        status.set("예약 실행 중에는 미완료 예약목록 실행을 중복 시작할 수 없습니다")
+        return
+
+    pending_items = [
+        item for item in get_tree_items_sorted_by_id()
+        if "done" not in tree.item(item)["tags"]
+    ]
+    if not pending_items:
+        status.set("실행할 미완료 예약이 없습니다")
+        return
+
+    auto_on_var.set(False)
+    auto_off_var.set(True)
+    auto_repeat_enabled.set(False)
+    auto_repeat_armed = False
+    next_auto_run_at = None
+    added_cooldown_until = None
+    pause_requested = False
+    emergency_stop = False
+    running = True
+    start_run_summary("run_pending_reservations")
+    try:
+        with open(settings_path("repeat_settings.txt"), "w") as f:
+            f.write("OFF")
+        status.set(f"미완료 예약목록 실행 시작 ({len(pending_items)}건)")
+        completed_count = 0
+        unavailable_count = 0
+        for index, item in enumerate(pending_items):
+            if emergency_stop:
+                status.set("⛔ ESC로 전체 실행 취소됨")
+                return
+            if "done" in tree.item(item)["tags"]:
+                continue
+            values = tree.item(item)["values"]
+            res = {
+                "id": values[0],
+                "date": values[1],
+                "time": values[2],
+                "court": int(values[3]),
+                "people": int(values[4]),
+            }
+            verified_calendar_month = None
+            if not click_selected_reservation_date(res):
+                if emergency_stop:
+                    status.set("⛔ ESC로 전체 실행 취소됨")
+                return
+
+            status.set(f"{res['id']}번 예약 시작 ({res['date']} {res['time']})")
+            started_at = time.monotonic()
+            try:
+                result = run_reservation(res)
+            except Exception:
+                record_run_attempt("EXCEPTION", time.monotonic() - started_at, had_exception=True)
+                raise
+            record_run_attempt(result, time.monotonic() - started_at)
+
+            if emergency_stop or result == "STOP":
+                status.set("⛔ 예약 실행 중단")
+                return
+            if result == "DONE":
+                tree.item(item, tags=("done",))
+                completed_count += 1
+            elif result not in ("NEXT_RESERVATION", NEXT_RESERVATION_AFTER_ESC):
+                status.set(f"❌ 예상하지 못한 예약 결과 ({result}) - 미완료 목록 중단")
+                return
+            else:
+                unavailable_count += 1
+
+            if index < len(pending_items) - 1:
+                if result == NEXT_RESERVATION_AFTER_ESC:
+                    ready = wait_for_next_reservation_transition()
+                else:
+                    ready = reset_after_reservation()
+                if not ready:
+                    status.set("❌ 다음 예약을 위한 화면 정리 실패 또는 취소 - 미완료 목록 중단")
+                    return
+        status.set(
+            f"미완료 예약목록 처리 완료 (완료 {completed_count}건, 예약 불가 {unavailable_count}건)"
+        )
+    finally:
+        running = False
+        print_run_summary_once("run_pending_reservations_end")
+
+
+tk.Button(
+    ui_content,
+    text="미완료 예약목록 실행",
+    command=run_pending_reservations,
+    bg="#FFE082",
+    fg="black",
+    activebackground="#FFD54F",
+    font=("맑은 고딕", 9, "bold"),
+    width=18,
+    height=1
+).grid(row=12, column=4, padx=2, pady=2, sticky="ew")
 
 
 def start_reservation_test_now():
