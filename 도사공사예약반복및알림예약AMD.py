@@ -3816,6 +3816,9 @@ def run_manual_start_flow(items=None):
 @track_reservation_activity
 def start_on_enter(event=None, from_auto=False, from_f2=False, pending_only=False):
     global emergency_stop, auto_repeat_armed, next_auto_run_at, refresh_repeat_enabled, sync_done_for_target, refresh_stop_guard_enabled, pause_requested
+    if running:
+        status.set("예약 실행 중에는 다른 실행을 시작할 수 없습니다")
+        return
     if from_auto and not from_f2 and (pause_requested or emergency_stop):
         return
     emergency_stop = False
@@ -4187,11 +4190,17 @@ def run_reservation_items(
     date_clicked_before_startup,
     auto_start_date_clicked,
     pending_only,
+    direct_date_click=False,
 ):
     start_run_summary(f"run_reservation_items:repeat={repeat_count},pending={int(bool(pending_only))}")
     for round_idx in range(repeat_count):
         round_ended_after_esc = False
-        for index, item in enumerate(items):
+        round_items = items
+        if direct_date_click and pending_only:
+            round_items = [item for item in items if "done" not in tree.item(item)["tags"]]
+            if not round_items:
+                continue
+        for index, item in enumerate(round_items):
 
             if emergency_stop:
                 status.set("⚠ ESC로 취소됨")
@@ -4217,8 +4226,11 @@ def run_reservation_items(
             date_already_clicked = (
                 date_clicked_before_startup and round_idx == 0 and index == 0
             )
-            if calendar_click_mode.get() == "auto" and not date_already_clicked:
+            if (direct_date_click or calendar_click_mode.get() == "auto") and not date_already_clicked:
                 page_down_and_fix(res["date"], res["id"])
+                if emergency_stop:
+                    print_run_summary_once("run_reservation_items_end")
+                    return
 
             if auto_start_date_clicked and round_idx == 0 and index == 0:
                 started_at = time.monotonic()
@@ -4248,19 +4260,23 @@ def run_reservation_items(
                     raise
             record_run_attempt(result, time.monotonic() - started_at, reservation_date=res["date"])
             if result == "MANUAL_LIST_FINISHED":
+                if direct_date_click:
+                    status.set("❌ 예상하지 못한 예약 결과 - 실행 중단")
+                    print_run_summary_once("run_reservation_items_end")
+                    return
                 print_run_summary_once("run_reservation_items_end")
                 return True
             round_ended_after_esc = result == NEXT_RESERVATION_AFTER_ESC
 
             if result in ("NEXT_RESERVATION", NEXT_RESERVATION_AFTER_ESC):
-                if result == "NEXT_RESERVATION" and index < len(items) - 1:
+                if result == "NEXT_RESERVATION" and index < len(round_items) - 1:
                     if not reset_after_reservation():
                         status.set("❌ 예약창 정리 실패 - 마우스 입력 없이 자동 실행 중지")
                         print_run_summary_once("run_reservation_items_end")
                         return
                 elif (
                     result == NEXT_RESERVATION_AFTER_ESC
-                    and index < len(items) - 1
+                    and index < len(round_items) - 1
                     and not wait_for_next_reservation_transition()
                 ):
                     status.set("⚠ ESC로 취소됨")
@@ -4270,8 +4286,9 @@ def run_reservation_items(
 
             if result == "STOP":
                 if (
-                    f2_mode_var.get() == "manual"
-                    and index == len(items) - 1
+                    not direct_date_click
+                    and f2_mode_var.get() == "manual"
+                    and index == len(round_items) - 1
                     and not emergency_stop
                 ):
                     print_run_summary_once("run_reservation_items_end")
@@ -4279,15 +4296,31 @@ def run_reservation_items(
                 print_run_summary_once("run_reservation_items_end")
                 return
 
+            if direct_date_click and result != "DONE":
+                status.set(f"❌ 예상하지 못한 예약 결과 ({result}) - 실행 중단")
+                print_run_summary_once("run_reservation_items_end")
+                return
             tree.item(item, tags=("done",))
 
-            if index < len(items) - 1:
+            if index < len(round_items) - 1:
                 if not reset_after_reservation():
                     status.set("❌ 예약창 정리 실패 - 마우스 입력 없이 자동 실행 중지")
                     print_run_summary_once("run_reservation_items_end")
                     return
 
+        if direct_date_click and pending_only and not any(
+            "done" not in tree.item(item)["tags"] for item in items
+        ):
+            continue
         if (
+            direct_date_click and round_idx < repeat_count - 1
+            and not emergency_stop and round_ended_after_esc
+        ):
+            if not wait_for_next_reservation_transition():
+                status.set("⚠ ESC로 취소됨")
+                print_run_summary_once("run_reservation_items_end")
+                return
+        elif (
             round_idx < repeat_count - 1
             and not emergency_stop
             and not round_ended_after_esc
@@ -4299,6 +4332,38 @@ def run_reservation_items(
 
     print_run_summary_once("run_reservation_items_end")
     return True
+
+
+def run_pending_reservations_now():
+    global running, emergency_stop, pause_requested
+
+    if running or auto_repeat_running or _reservation_activity or _warmup_busy:
+        status.set("예약 실행 중에는 다른 실행을 시작할 수 없습니다")
+        return
+    items = [
+        item for item in get_tree_items_sorted_by_id()
+        if "done" not in tree.item(item)["tags"]
+    ]
+    if not items:
+        status.set("실행할 미완료 예약이 없습니다")
+        return
+
+    try:
+        repeat_count = max(1, int(list_repeat_count_var.get()))
+    except (TypeError, ValueError, tk.TclError):
+        repeat_count = 1
+
+    running = True
+    emergency_stop = False
+    pause_requested = False
+    try:
+        completed = run_reservation_items(
+            items, repeat_count, False, False, True, direct_date_click=True
+        )
+        if completed and not emergency_stop:
+            status.set(f"미완료 예약 목록 {repeat_count}회 실행 종료")
+    finally:
+        running = False
 
 
 # ============================
@@ -4853,6 +4918,16 @@ tk.Button(
     height=1
 ).grid(row=12, column=3, columnspan=2, padx=2, pady=2)
 
+tk.Button(
+    root,
+    text="미완료 예약 목록 실행",
+    command=run_pending_reservations_now,
+    bg="#C8E6C9",
+    fg="black",
+    activebackground="#A5D6A7",
+    font=("맑은 고딕", 10, "bold"),
+).grid(row=12, column=5, padx=2, pady=2, sticky="ew")
+
 
 def start_reservation_test_now():
     # 테스트 버튼은 목표시간 대기 없이 즉시 실행한다.
@@ -4885,7 +4960,7 @@ ttk.Button(
 ttk.Label(
     root, text="자동 모드: 5/4/3/2분·10초 전, 2초 전부터 신규 작업 금지\n"
                "영역 (273,384)~(686,489) 읽기만 수행 / 클릭·새로고침 없음"
-).grid(row=42, column=0, columnspan=5, sticky="w")
+).grid(row=42, column=0, columnspan=6, sticky="w")
 
 def on_close():
     global emergency_stop
@@ -4938,7 +5013,7 @@ def persist_court_people_state(*_):
         json.dump(data, f, ensure_ascii=False)
 
 settings_frame = ttk.LabelFrame(root, text="ui 및 코드 수정")
-settings_frame.grid(row=0, column=0, columnspan=5, sticky="ew", padx=2, pady=(2, 4))
+settings_frame.grid(row=0, column=0, columnspan=6, sticky="ew", padx=2, pady=(2, 4))
 
 ttk.Label(settings_frame, text="").grid(row=0, column=0, padx=(4, 6), pady=(2, 2), sticky="w")
 ttk.Label(settings_frame, text="항목").grid(row=0, column=1, padx=(0, 8), pady=(2, 2), sticky="w")
@@ -5018,7 +5093,7 @@ sync_offset_var.trace_add("write", on_schedule_setting_changed)
 
 
 
-ttk.Label(root, text="예약 조건 설정").grid(row=4, column=0, columnspan=5)
+ttk.Label(root, text="예약 조건 설정").grid(row=4, column=0, columnspan=6)
 
 date_var = tk.StringVar()
 court_var = tk.StringVar()
@@ -5088,7 +5163,7 @@ time_listbox.selection_clear(0, tk.END)
 
 columns = ("id", "date", "time", "court", "people")
 tree = ttk.Treeview(root, columns=columns, show="headings", height=6, selectmode="extended")
-tree.grid(row=11, column=0, columnspan=5)
+tree.grid(row=11, column=0, columnspan=6, sticky="ew")
 tree.tag_configure("done", background="#c8f7c5")
 
 def get_tree_items_sorted_by_id():
@@ -5116,7 +5191,7 @@ tree.column("time", width=60)
 tree.column("court", width=50)
 tree.column("people", width=50)
 
-ttk.Label(root, textvariable=status).grid(row=13, column=0, columnspan=5)
+ttk.Label(root, textvariable=status).grid(row=13, column=0, columnspan=6)
 
 # F2 모드
 f2_mode_var = tk.StringVar(value="manual")
@@ -5145,7 +5220,7 @@ def auto_f2_tick():
     try:
         if (
             not pause_requested and not emergency_stop
-            and not _reservation_activity and not _warmup_busy
+            and not running and not _reservation_activity and not _warmup_busy
             and f2_mode_var.get() == "auto"
         ):
             now = datetime.datetime.now()
@@ -5830,6 +5905,9 @@ def auto_repeat_tick():
     global next_auto_run_at, auto_repeat_running, added_cooldown_until, auto_repeat_armed, refresh_repeat_enabled, refresh_stop_guard_enabled
 
     try:
+        if running:
+            root.after(AUTO_REPEAT_TICK_MS, auto_repeat_tick)
+            return
         if pause_requested and (not emergency_stop):
             status.set("⏸ ESC 일시정지 중 - ESC 짧게 재개 / ESC 0.5초 이상 취소")
             root.after(AUTO_REPEAT_TICK_MS, auto_repeat_tick)
