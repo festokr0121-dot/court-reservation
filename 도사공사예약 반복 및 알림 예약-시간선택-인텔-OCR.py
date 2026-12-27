@@ -6113,6 +6113,14 @@ def run_pending_reservations():
         status.set("실행할 미완료 예약이 없습니다")
         return
 
+    try:
+        repeat_count = int(list_repeat_count_var.get())
+        if repeat_count < 1:
+            raise ValueError
+    except (tk.TclError, TypeError, ValueError):
+        status.set("예약리스트 반복횟수는 1 이상의 정수로 입력하세요")
+        return
+
     auto_on_var.set(False)
     auto_off_var.set(True)
     auto_repeat_enabled.set(False)
@@ -6126,60 +6134,90 @@ def run_pending_reservations():
     try:
         with open(settings_path("repeat_settings.txt"), "w") as f:
             f.write("OFF")
-        status.set(f"미완료 예약목록 실행 시작 ({len(pending_items)}건)")
+        status.set(f"미완료 예약목록 실행 시작 ({len(pending_items)}건, 최대 {repeat_count}회)")
         completed_count = 0
-        unavailable_count = 0
-        for index, item in enumerate(pending_items):
-            if emergency_stop:
-                status.set("⛔ ESC로 전체 실행 취소됨")
-                return
-            if "done" in tree.item(item)["tags"]:
-                continue
-            values = tree.item(item)["values"]
-            res = {
-                "id": values[0],
-                "date": values[1],
-                "time": values[2],
-                "court": int(values[3]),
-                "people": int(values[4]),
-            }
-            verified_calendar_month = None
-            if not click_selected_reservation_date(res):
+        unavailable_attempts = 0
+        previous_result = None
+        for round_index in range(repeat_count):
+            round_items = []
+            for item in pending_items:
+                if not tree.exists(item):
+                    status.set("❌ 실행 중 예약목록이 변경되어 미완료 목록 중단")
+                    return
+                if "done" not in tree.item(item)["tags"]:
+                    round_items.append(item)
+            if not round_items:
+                break
+
+            for item in round_items:
                 if emergency_stop:
                     status.set("⛔ ESC로 전체 실행 취소됨")
-                return
-
-            status.set(f"{res['id']}번 예약 시작 ({res['date']} {res['time']})")
-            started_at = time.monotonic()
-            try:
-                result = run_reservation(res)
-            except Exception:
-                record_run_attempt("EXCEPTION", time.monotonic() - started_at, had_exception=True)
-                raise
-            record_run_attempt(result, time.monotonic() - started_at)
-
-            if emergency_stop or result == "STOP":
-                status.set("⛔ 예약 실행 중단")
-                return
-            if result == "DONE":
-                tree.item(item, tags=("done",))
-                completed_count += 1
-            elif result not in ("NEXT_RESERVATION", NEXT_RESERVATION_AFTER_ESC):
-                status.set(f"❌ 예상하지 못한 예약 결과 ({result}) - 미완료 목록 중단")
-                return
-            else:
-                unavailable_count += 1
-
-            if index < len(pending_items) - 1:
-                if result == NEXT_RESERVATION_AFTER_ESC:
-                    ready = wait_for_next_reservation_transition()
-                else:
-                    ready = reset_after_reservation()
-                if not ready:
-                    status.set("❌ 다음 예약을 위한 화면 정리 실패 또는 취소 - 미완료 목록 중단")
                     return
+                if not tree.exists(item):
+                    status.set("❌ 실행 중 예약목록이 변경되어 미완료 목록 중단")
+                    return
+                if "done" in tree.item(item)["tags"]:
+                    continue
+                if previous_result is not None:
+                    if previous_result == NEXT_RESERVATION_AFTER_ESC:
+                        ready = wait_for_next_reservation_transition()
+                    else:
+                        ready = reset_after_reservation()
+                    if not ready:
+                        status.set("❌ 다음 예약을 위한 화면 정리 실패 또는 취소 - 미완료 목록 중단")
+                        return
+                    if not tree.exists(item):
+                        status.set("❌ 실행 중 예약목록이 변경되어 미완료 목록 중단")
+                        return
+                values = tree.item(item)["values"]
+                res = {
+                    "id": values[0],
+                    "date": values[1],
+                    "time": values[2],
+                    "court": int(values[3]),
+                    "people": int(values[4]),
+                }
+                verified_calendar_month = None
+                if not click_selected_reservation_date(res):
+                    if emergency_stop:
+                        status.set("⛔ ESC로 전체 실행 취소됨")
+                    return
+
+                status.set(
+                    f"[{round_index + 1}/{repeat_count}] "
+                    f"{res['id']}번 예약 시작 ({res['date']} {res['time']})"
+                )
+                started_at = time.monotonic()
+                try:
+                    result = run_reservation(res)
+                except Exception:
+                    record_run_attempt("EXCEPTION", time.monotonic() - started_at, had_exception=True)
+                    raise
+                record_run_attempt(result, time.monotonic() - started_at)
+
+                if emergency_stop or result == "STOP":
+                    status.set("⛔ 예약 실행 중단")
+                    return
+                if not tree.exists(item):
+                    status.set("❌ 실행 중 예약목록이 변경되어 미완료 목록 중단")
+                    return
+                if result == "DONE":
+                    tree.item(item, tags=("done",))
+                    completed_count += 1
+                elif result not in ("NEXT_RESERVATION", NEXT_RESERVATION_AFTER_ESC):
+                    status.set(f"❌ 예상하지 못한 예약 결과 ({result}) - 미완료 목록 중단")
+                    return
+                else:
+                    unavailable_attempts += 1
+                previous_result = result
+
+        remaining_count = sum(
+            1 for item in pending_items
+            if tree.exists(item) and "done" not in tree.item(item)["tags"]
+        )
         status.set(
-            f"미완료 예약목록 처리 완료 (완료 {completed_count}건, 예약 불가 {unavailable_count}건)"
+            f"미완료 예약목록 처리 완료 (완료 {completed_count}건, "
+            f"미완료 {remaining_count}건, 예약 불가 시도 {unavailable_attempts}회)"
         )
     finally:
         running = False
