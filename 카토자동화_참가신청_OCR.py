@@ -1170,6 +1170,17 @@ def select_autocomplete_by_dom(name, club, label):
     add_log(f"{label} DOM 미감지({AUTOCOMPLETE_OCR_TIMEOUT_SEC:.0f}초) -> OCR 대체")
     return False
 
+def focus_participant_by_blank_tab():
+    """C03: 빈공간(880,230) 클릭 -> 0.5초 -> Tab 1회 -> 0.5초."""
+    add_step_log("C03", "참가자명 포커스", "START", "빈공간 (880,230) 클릭")
+    pyautogui.click(880, 230)
+    time.sleep(0.5)
+    if STOP_FLAG:
+        return
+    pyautogui.press("tab")
+    time.sleep(0.5)
+    add_step_log("C03", "참가자명 포커스", "OK", "클릭 -> 0.5초 -> Tab 1회 -> 0.5초 완료")
+
 def select_autocomplete_dom_then_ocr(name, club, label):
     result = select_autocomplete_by_dom(name, club, label)
     if result is None:
@@ -1482,7 +1493,7 @@ def click_step8_participation_by_detect_row(did_pagedown=False):
     return False
 
 def click_step8_list_entry_with_text_first():
-    """B03: 단일 박스 안에서 DOM으로 찾은 '참가신청' 후보 중 가장 위쪽 중심을 클릭한다."""
+    """B03: 1차 DOM 문서 순서 첫 번째 '참가신청' 클릭, 실패 시 박스 (130,640,240,740) 내 가장 위쪽 요소로 백업."""
     global CURRENT_X_OFFSET_PX, CURRENT_Y_OFFSET_PX, LOCK_Y_OFFSET_TO_39
     CURRENT_X_OFFSET_PX = 0
     CURRENT_Y_OFFSET_PX = 0
@@ -1490,16 +1501,17 @@ def click_step8_list_entry_with_text_first():
 
     def _box_detect(box, label):
         """박스 내부 '참가신청' 계열 텍스트 요소 중 가장 위쪽 중심점 (x, y)를 반환, 없으면 None."""
-        if driver is None:
-            add_log(f"Step8 박스 감지 실패[{label}]: Selenium driver 없음")
+        if _dom_driver_for_autocomplete() is None:
+            add_log(f"Step8 박스 감지 실패[{label}]: Selenium driver 없음/미연결")
             return None
 
-        l, t, r, b = box
+        l, t, r, b = box if box is not None else (0, 0, 0, 0)
         script = """
         const left = arguments[0];
         const top = arguments[1];
         const right = arguments[2];
         const bottom = arguments[3];
+        const useBox = arguments[4];
 
         const browserLeft = window.screenX;
         const browserTop = window.screenY + (window.outerHeight - window.innerHeight);
@@ -1507,16 +1519,22 @@ def click_step8_list_entry_with_text_first():
         const norm = (s) => (s || '').replace(/\\s+/g, '');
         const candidates = [];
 
-        const nodes = Array.from(document.querySelectorAll('a,button,[role="button"],td,span,div'));
+        const BAD = ['INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'SCRIPT', 'STYLE'];
+        const isTarget = (t) => t === '참가신청' || t === '참가자신청';
+        const nodes = Array.from(document.querySelectorAll('a,button,[role="button"],td,span,div,li,p'));
         for (const el of nodes) {
+            if (BAD.includes(el.tagName)) continue;
             const raw = (el.innerText || el.textContent || '').trim();
             const text = norm(raw);
-            if (!text) continue;
-            if (!(text.includes('참가자신청') || text.includes('참가신청'))) continue;
+            if (!isTarget(text)) continue;
+            if (Array.from(el.children).some(ch => isTarget(norm(ch.innerText || ch.textContent)))) continue;
 
+            const st = window.getComputedStyle(el);
+            if (st.display === 'none' || st.visibility === 'hidden') continue;
             const rect = el.getBoundingClientRect();
             if (rect.width < 4 || rect.height < 4) continue;
 
+            if (!useBox) { candidates.push({ el: el, raw: raw }); continue; }
             const cx = browserLeft + rect.left + rect.width / 2;
             const cy = browserTop + rect.top + rect.height / 2;
             if (cx < left || cx > right || cy < top || cy > bottom) continue;
@@ -1532,6 +1550,21 @@ def click_step8_list_entry_with_text_first():
             return { ok: false, count: 0 };
         }
 
+        if (!useBox) {
+            const pick = candidates[0];
+            pick.el.scrollIntoView({ block: 'center', inline: 'nearest' });
+            const r2 = pick.el.getBoundingClientRect();
+            return {
+                ok: true,
+                count: candidates.length,
+                first: {
+                    x: Math.round(window.screenX + r2.left + r2.width / 2),
+                    y: Math.round(window.screenY + (window.outerHeight - window.innerHeight) + r2.top + r2.height / 2),
+                    text: pick.raw.slice(0, 80)
+                }
+            };
+        }
+
         candidates.sort((a, b) => a.y - b.y || a.x - b.x);
         return {
             ok: true,
@@ -1541,23 +1574,32 @@ def click_step8_list_entry_with_text_first():
         """
 
         try:
-            result = driver.execute_script(script, l, t, r, b)
+            result = driver.execute_script(script, l, t, r, b, box is not None)
             if result and result.get("ok"):
                 first = result.get("first") or {}
                 add_log(
-                    f"Step8 박스 감지 성공[{label}]: box={box}, count={result.get('count', 0)}, "
+                    f"Step8 감지 성공[{label}]: box={box}, count={result.get('count', 0)}, "
                     f"first=({first.get('x')},{first.get('y')}), text={first.get('text', '')}"
                 )
+                if box is None:
+                    time.sleep(0.3)
+                    result = driver.execute_script(script, l, t, r, b, False) or result
+                    first = result.get("first") or first
                 return int(first.get("x")), int(first.get("y"))
-            add_log(f"Step8 박스 감지 실패[{label}]: box={box}, count=0")
+            add_log(f"Step8 감지 실패[{label}]: box={box}, count=0")
             return None
         except Exception as e:
-            add_log(f"Step8 박스 감지 예외[{label}]: {e}")
+            add_log(f"Step8 감지 예외[{label}]: {e}")
             return None
 
-    detected = _box_detect(STEP8_PRIMARY_BOX, "list")
+    detected = _box_detect(None, "DOM 첫 번째")
+    method = "DOM 첫 번째"
     if detected is None:
-        add_log(f"Step8 감지 실패: box={STEP8_PRIMARY_BOX} -> 미클릭 재시도")
+        add_log(f"Step8 DOM 첫 번째 실패 -> 박스 백업 {STEP8_PRIMARY_BOX}")
+        detected = _box_detect(STEP8_PRIMARY_BOX, "박스 백업")
+        method = "박스 백업"
+    if detected is None:
+        add_log(f"Step8 감지 실패(DOM 첫 번째/박스 백업 모두): box={STEP8_PRIMARY_BOX} -> 미클릭 재시도")
         return "no-detect"
 
     x, y = detected
@@ -1566,7 +1608,7 @@ def click_step8_list_entry_with_text_first():
     LOCK_Y_OFFSET_TO_39 = False
     pyautogui.click(x, y)
     add_log(
-        f"Step8 감지 성공 -> 클릭 coord=({x},{y}), box={STEP8_PRIMARY_BOX}, "
+        f"Step8 감지 성공[{method}] -> 클릭 coord=({x},{y}), "
         f"y_offset={CURRENT_Y_OFFSET_PX}"
     )
     return "text-detected-first"
@@ -1709,7 +1751,7 @@ OCR_REGION_RB = (917, 1021)
 STEP8_BTN_RGB = (33, 123, 178)
 STEP8_BTN_TOL = 12
 OCR_SCALE = 2
-OCR_PAGE_WAIT_SEC = 1.0
+OCR_PAGE_WAIT_SEC = 0.5
 _ocr_engine = None
 
 def _ocr_recognize_layout(image):
@@ -1828,42 +1870,167 @@ def scan_participation_button_on_row(y, x_start, image=None):
                 run_start = None
     return None
 
+DOM_PARTICIPATION_JS = r"""
+const deptN = arguments[0];
+const doScroll = arguments[1];
+const norm = (s) => (s || '').replace(/\s+/g, '');
+if (!deptN) return { ok: false, reason: 'no-dept' };
+const BAD = ['INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'SCRIPT', 'STYLE', 'NOSCRIPT'];
+
+function shown(el) {
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden') return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 4 && r.height >= 4;
+}
+function isBtn(el) {
+    if (BAD.includes(el.tagName)) return false;
+    if (norm(el.innerText || el.textContent) !== '참가신청') return false;
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    for (const ch of Array.from(el.children)) {
+        if (norm(ch.innerText || ch.textContent) === '참가신청') return false;
+    }
+    return shown(el);
+}
+function hasDept(el) {
+    return !BAD.includes(el.tagName) && norm(el.innerText || el.textContent).includes(deptN);
+}
+
+const all = Array.from(document.body.querySelectorAll('*'));
+const deptEls = all.filter(el => hasDept(el) && !Array.from(el.children).some(hasDept) && shown(el));
+const rows = [];
+for (const d of deptEls) {
+    const dr = d.getBoundingClientRect();
+    let anc = d;
+    for (let i = 0; i < 8 && anc; i++, anc = anc.parentElement) {
+        const btns = Array.from(anc.querySelectorAll('*')).filter(isBtn);
+        if (btns.length === 0) continue;
+        if (btns.length > 1) break;
+        rows.push({ btn: btns[0], n: btns.length, dtop: dr.top });
+        break;
+    }
+}
+if (rows.length === 0) return { ok: false, reason: 'not-found', depts: deptEls.length };
+
+rows.sort((a, b) => (a.n === 1 ? 0 : 1) - (b.n === 1 ? 0 : 1) || a.dtop - b.dtop);
+const pick = rows[0].btn;
+if (doScroll) pick.scrollIntoView({ block: 'center', inline: 'nearest' });
+const r = pick.getBoundingClientRect();
+const browserLeft = window.screenX;
+const browserTop = window.screenY + (window.outerHeight - window.innerHeight);
+return {
+    ok: true,
+    x: Math.round(browserLeft + r.left + r.width / 2),
+    y: Math.round(browserTop + r.top + r.height / 2),
+    bx: Math.round(browserLeft + r.left),
+    by: Math.round(browserTop + r.top),
+    bw: Math.round(r.width),
+    bh: Math.round(r.height),
+    n: rows[0].n,
+    rows: rows.length
+};
+"""
+
+def dom_find_participation_button(dept):
+    """DOM에서 부서 줄의 '참가신청' 버튼 화면 좌표를 찾는다. 반환 (x, y) 또는 None(연결/JS 오류, 미검출)."""
+    dept_n = re.sub(r"\s+", "", dept or "")
+    if _dom_driver_for_autocomplete() is None:
+        add_log("참가신청 DOM 미연결")
+        return None
+    try:
+        res = driver.execute_script(DOM_PARTICIPATION_JS, dept_n, True) or {}
+        if not res.get("ok"):
+            add_log(f"참가신청 DOM 미검출: {res}")
+            return None
+        time.sleep(0.3)
+        res = driver.execute_script(DOM_PARTICIPATION_JS, dept_n, False) or res
+        if not res.get("ok"):
+            return None
+        add_log(f"참가신청 DOM 검출: {res}")
+        box = (int(res.get("bx", res["x"])), int(res.get("by", res["y"])),
+               int(res.get("bw", 0)), int(res.get("bh", 0)))
+        return int(res["x"]), int(res["y"]), box
+    except Exception as e:
+        add_log(f"참가신청 DOM 오류: {e}")
+        return None
+
+def dom_button_color_ok(box, min_pixels=10):
+    """DOM 버튼 영역을 캡처해 참가신청 색상(33,123,178, tol 12) 픽셀이 충분한지 확인. (ok, count) 반환."""
+    bx, by, bw, bh = box
+    sw, sh = pyautogui.size()
+    left, top = max(0, bx), max(0, by)
+    right, bottom = min(sw, bx + max(bw, 1)), min(sh, by + max(bh, 1))
+    if right - left < 1 or bottom - top < 1:
+        return False, 0
+    img = pyautogui.screenshot(region=(left, top, right - left, bottom - top))
+    px = img.load()
+    tr, tg, tb = STEP8_BTN_RGB
+    cnt = 0
+    for iy in range(img.height):
+        for ix in range(img.width):
+            r, g, b = px[ix, iy][:3]
+            if abs(r - tr) <= STEP8_BTN_TOL and abs(g - tg) <= STEP8_BTN_TOL and abs(b - tb) <= STEP8_BTN_TOL:
+                cnt += 1
+    return cnt >= min_pixels, cnt
+
 def click_participation_ocr_flow():
-    """B04~B06: OCR 부서 탐색 -> 참가신청 색상확인 -> 클릭. 성공 True, 처음부터 재시도 False."""
+    """B04~B06: DOM 전용(부서 줄 '참가신청' 버튼) -> 버튼 영역 색상확인 -> 더블클릭. 성공 True, 처음부터 재시도 False."""
     dept = department_var.get()
     step_wait = float(delay_step8.get())
-    did_pagedown = False
 
+    add_step_log("B04", "DOM 부서 탐색", "START", f"dept={dept}")
+    dom_btn = dom_find_participation_button(dept)
+    if dom_btn is not None:
+        add_step_log("B04", "DOM 부서 탐색", "OK", "DOM 감지")
+        dom_x, dom_y, dom_box = dom_btn
+        color_ok, cnt = dom_button_color_ok(dom_box)
+        if not color_ok:
+            add_step_log("B05", "참가신청 색상확인", "FAIL",
+                         f"DOM 버튼 색상 불일치(rgb={STEP8_BTN_RGB}, tol={STEP8_BTN_TOL}, 일치픽셀={cnt}) -> 클릭 안 함, PageUp 후 0.5초 대기, B01부터 재시작")
+            status.set(f"참가신청 색상 불일치({dept}) - 처음부터 재시도")
+            pyautogui.press("pageup")
+            time.sleep(OCR_PAGE_WAIT_SEC)
+            return False
+        add_step_log("B05", "참가신청 색상확인", "OK", f"DOM btn=({dom_x},{dom_y}), 일치픽셀={cnt}")
+        add_step_log("B06", "참가신청 클릭", "START", f"DOM coord=({dom_x},{dom_y})")
+        pyautogui.moveTo(dom_x, dom_y, duration=step_wait)
+        time.sleep(step_wait)
+        pyautogui.doubleClick(dom_x, dom_y)
+        add_step_log("B06", "참가신청 클릭", "OK", "DOM 더블클릭 실행")
+        return True
+    add_step_log("B04", "DOM 부서 탐색", "FAIL", "DOM 미연결/JS 오류/미검출 -> PageUp 후 0.5초 대기, B01부터 재시작(OCR 대체 안 함)")
+    status.set(f"부서 미감지({dept}) - 처음부터 재시도")
+    pyautogui.press("pageup")
+    time.sleep(OCR_PAGE_WAIT_SEC)
+    return False
+
+def click_participation_ocr_fallback(dept, step_wait):
+    """(현재 호출 안 함) 예전 OCR 부서 탐색 -> 색상확인 -> 클릭 흐름. 보관용."""
     add_step_log("B04", "OCR 부서 탐색", "START", f"dept={dept}, region={OCR_REGION_LT}-{OCR_REGION_RB}")
     try:
         found = ocr_find_department_row(dept)
-        if found is None:
-            pyautogui.press("pagedown")
-            did_pagedown = True
-            add_step_log("B04", "OCR 부서 탐색", "RETRY", "미발견 -> PageDown 후 1초 대기")
-            time.sleep(OCR_PAGE_WAIT_SEC)
-            if STOP_FLAG:
-                return False
-            found = ocr_find_department_row(dept)
     except Exception as e:
-        add_step_log("B04", "OCR 부서 탐색", "FAIL", f"OCR 오류: {e}")
-        restore_step8_view_if_needed(did_pagedown)
+        add_step_log("B04", "OCR 부서 탐색", "FAIL", f"OCR 오류: {e} -> PageUp 후 0.5초 대기, B01부터 재시작")
+        pyautogui.press("pageup")
+        time.sleep(OCR_PAGE_WAIT_SEC)
         return False
 
     if found is None:
-        add_step_log("B04", "OCR 부서 탐색", "FAIL", "PageDown 후에도 미발견 -> PageUp 후 1초 대기, 처음부터")
+        add_step_log("B04", "부서 미감지", "FAIL", "DOM/OCR 모두 미발견 -> PageUp 후 0.5초 대기, B01부터 재시작")
+        status.set(f"부서 미감지({dept}) - 처음부터 재시도")
         pyautogui.press("pageup")
         time.sleep(OCR_PAGE_WAIT_SEC)
         return False
     row_y, text_right_x = found
-    add_step_log("B04", "OCR 부서 탐색", "OK", f"row_y={row_y}, text_right_x={text_right_x}, did_pagedown={did_pagedown}")
+    add_step_log("B04", "OCR 부서 탐색", "OK", f"row_y={row_y}, text_right_x={text_right_x}")
 
     add_step_log("B05", "참가신청 색상확인", "START", f"rgb={STEP8_BTN_RGB}, tol={STEP8_BTN_TOL}")
     btn = scan_participation_button_on_row(row_y, text_right_x)
     if btn is None:
-        add_step_log("B05", "참가신청 색상확인", "FAIL", "같은 줄 우측에서 색상 미일치 -> 처음부터")
+        add_step_log("B05", "참가신청 색상확인", "FAIL", "같은 줄 우측에서 색상 미일치 -> PageUp 후 0.5초 대기, B01부터 재시작")
         status.set(f"참가신청 색상 불일치({dept}) - 재시도")
-        restore_step8_view_if_needed(did_pagedown)
+        pyautogui.press("pageup")
+        time.sleep(OCR_PAGE_WAIT_SEC)
         return False
     add_step_log("B05", "참가신청 색상확인", "OK", f"btn=({btn[0]},{btn[1]})")
 
@@ -1907,8 +2074,8 @@ def run_after_step8():
         # 🔥 로딩 끝난 후 포커스 좌표 클릭 + 0.5초 대기
         ("포커스 고정", lambda: (pyautogui.click(766, 373), time.sleep(get_float_setting(delay_focus_wait, 0.5)))),
 
-        # 🔥 다음 단계: 270,725 더블클릭
-        ("좌표 270,725 더블클릭", lambda: (pyautogui.doubleClick(270, 725), time.sleep(float(delay_autocomplete.get())))),
+        # C03: 빈공간(880,230) 클릭 -> 0.5초 -> Tab 1회 -> 0.5초 (참가자명 입력칸 포커스)
+        ("C03 빈공간 880,230 클릭 + Tab", lambda: focus_participant_by_blank_tab()),
 
         # 🔥 참가자명 자동완성
         ("참가자명 자동완성", lambda: (action_min_yonggi_final(), time.sleep(float(delay_autocomplete.get())))),
@@ -1922,7 +2089,6 @@ def run_after_step8():
         steps.append(("탭", lambda: (pyautogui.press("tab"), time.sleep(float(delay_autocomplete.get())))))
 
     steps += [
-        ("좌표 270,880 클릭", lambda: (pyautogui.click(270, 880), time.sleep(float(delay_autocomplete.get())))),
         ("파트너명 자동완성", lambda: (action_shin_myeongsik(), time.sleep(float(delay_autocomplete.get())))),
 
       
@@ -2114,7 +2280,7 @@ def run_automation(step8_idx, step8_coords, immediate_start=False):
 
             # B04~B06) OCR 부서 탐색 -> 참가신청 색상확인 -> 클릭 (실패 시 B01부터 재시도)
             if STOP_FLAG:
-                add_step_log("B04", "OCR 부서 탐색", "STOP")
+                add_step_log("B04", "DOM 부서 탐색", "STOP")
                 return
             if click_participation_ocr_flow():
                 break
@@ -2126,7 +2292,7 @@ def run_automation(step8_idx, step8_coords, immediate_start=False):
     steps = [
         ("로딩 감지(대기)", wait_loading_done_auto),
         ("포커스 고정", lambda: (pyautogui.click(apply_x_offset(FOCUS_X), apply_y_offset(FOCUS_Y)), time.sleep(get_float_setting(delay_focus_wait, 0.5)))),
-        ("좌표 270,725 더블클릭", lambda: (pyautogui.doubleClick(apply_x_offset(270), apply_y_offset(725)), time.sleep(float(delay_autocomplete.get())))),
+        ("C03 빈공간 880,230 클릭 + Tab", lambda: focus_participant_by_blank_tab()),
         ("참가자명 자동완성", lambda: (action_min_yonggi_final(), time.sleep(float(delay_autocomplete.get())))),
         ("탭", lambda: (pyautogui.press("tab"), time.sleep(float(delay_autocomplete.get())))),
     ]
@@ -2136,8 +2302,7 @@ def run_automation(step8_idx, step8_coords, immediate_start=False):
         steps.append(("탭", lambda: (pyautogui.press("tab"), time.sleep(float(delay_autocomplete.get())))))
 
     steps += [
-        ("좌표 270,880 포커스 보정", lambda: (pyautogui.doubleClick(apply_x_offset(270), apply_y_offset(880)), time.sleep(float(delay_autocomplete.get()) + 0.15))),
-                ("파트너명 자동완성", lambda: (action_shin_myeongsik(), time.sleep(float(delay_autocomplete.get())))),
+        ("파트너명 자동완성", lambda: (action_shin_myeongsik(), time.sleep(float(delay_autocomplete.get())))),
         ("탭", lambda: (pyautogui.press("tab"), time.sleep(float(delay_autocomplete.get())))),
     ]
 
@@ -2395,23 +2560,22 @@ def show_flow_coordinate_table():
         ("A", "A03", "초기 포커스 클릭", f"{FOCUS_X},{FOCUS_Y}", f"{delay_autocomplete.get()}초", "1회 실행"),
         ("B", "B01", "NAV 클릭", f"{NAV_X},{NAV_Y}", f"{delay_loop_wait.get()}초", "클릭 후 루프 대기"),
         ("B", "B02", "로딩 색상 감지", "95,63", f"최대 {delay_loading.get()}초", f"감지 완료 후 {delay_post_loading.get()}초(+루프 {delay_loop_wait.get()}초) 대기"),
-        ("B", "B03", "참가신청 목록 클릭", f"박스 {STEP8_PRIMARY_BOX}", "1.0초", "박스 내 DOM '참가신청' 후보 중 가장 위쪽 중심 클릭, 미감지 시 B01 재시도"),
-        ("B", "B04", "OCR 부서 탐색", "13,86 ~ 917,1021", "1.0초", "미발견 시 PageDown 1초 후 재확인, 그래도 없으면 PageUp 1초 후 처음부터"),
-        ("B", "B05", "참가신청 색상확인", "부서 줄 우측 스캔", "즉시", "RGB(33,123,178) 허용오차 12, 불일치 시 처음부터"),
-        ("B", "B06", "참가신청 더블클릭", "OCR/색상 스캔 위치", f"{delay_step8.get()}초", "moveTo 후 더블클릭"),
+        ("B", "B03", "참가신청 목록 클릭", f"박스 {STEP8_PRIMARY_BOX}", "1.0초", "1차 DOM 전체에서 '참가신청'(정확히 일치) 문서순서 첫 번째 클릭(scrollIntoView), 실패 시 박스 백업(가장 위쪽), 둘 다 실패 시 B01 재시도"),
+        ("B", "B04", "부서 탐색(DOM 전용)", "DOM(Chrome 9222)", "0.5초", "DOM 미연결/JS 오류/미검출 시 OCR 대체 없이 PageUp 후 0.5초 대기, B01부터 재시작"),
+        ("B", "B05", "참가신청 색상확인(DOM/OCR 공통)", "DOM 버튼 영역 / 부서 줄 우측 스캔", "즉시", "RGB(33,123,178) 허용오차 12, 불일치 시 클릭 안 함, PageUp 후 0.5초 대기, B01부터 재시작"),
+        ("B", "B06", "참가신청 더블클릭", "DOM 버튼 / OCR 색상 스캔 위치", f"{delay_step8.get()}초", "moveTo 후 더블클릭"),
         ("C", "C01", "로딩 감지(비대기)", "95,63", "즉시", "색상 1회 확인 후 즉시 다음 단계 진행"),
         ("C", "C02", "포커스 고정", f"{FOCUS_X},{FOCUS_Y}", f"{delay_focus_wait.get()}초", "클릭 후 포커스 대기"),
-        ("C", "C03", "참가자명 필드 더블클릭", "270,725", f"{delay_autocomplete.get()}초", "더블클릭"),
+        ("C", "C03", "참가자명 포커스(빈공간 클릭 + Tab)", "880,230 클릭", "0.5초+0.5초", "빈공간 클릭 → 0.5초 → Tab 1회 → 0.5초 (Tab으로 참가자명 칸 포커스 전제)"),
         ("C", "C04", "참가자명 자동완성 선택(DOM 우선, 실패 시 OCR)", "DOM / OCR 18,699~609,1028", "0.5초x최대20회", "DOM: 이름+클럽명 포함 요소 클릭 → 10초 미감지 시 OCR 대체 → 실패 시 중단(클럽명 미감지)"),
         ("C", "C05", "탭(참가자명)", "-", f"{delay_autocomplete.get()}초", "tab"),
         ("C", "C06", "1 입력(참가자명)", "-", f"{delay_autocomplete.get()}초", "챌린저/개나리: 건너뜀"),
         ("C", "C07", "탭(참가자명)", "-", f"{delay_autocomplete.get()}초", "챌린저/개나리: 건너뜀"),
-        ("C", "C08", "파트너명 필드 포커스", "270,880", f"{delay_autocomplete.get()}초", "더블클릭"),
-        ("C", "C09", "파트너명 자동완성 선택(DOM 우선, 실패 시 OCR)", "DOM / OCR 18,699~609,1028", "0.5초x최대20회", "DOM: 이름+클럽명 포함 요소 클릭 → 10초 미감지 시 OCR 대체 → 실패 시 중단(클럽명 미감지)"),
-        ("C", "C10", "탭(파트너명)", "-", f"{delay_autocomplete.get()}초", "tab"),
-        ("C", "C11", "1 입력(파트너명)", "-", f"{delay_autocomplete.get()}초", "챌린저/개나리: 건너뜀"),
-        ("C", "C12", "탭(파트너명)", "-", f"{delay_autocomplete.get()}초", "챌린저/개나리: 건너뜀"),
-        ("C", "C13", "연락처/입금자 입력", "DOM 우선", f"{delay_autocomplete.get()}초", "실패 시 키보드 폴백(0, 6229, 2975, 입금자명)"),
+        ("C", "C08", "파트너명 자동완성 선택(DOM 우선, 실패 시 OCR)", "DOM / OCR 18,699~609,1028", "0.5초x최대20회", "DOM: 이름+클럽명 포함 요소 클릭 → 10초 미감지 시 OCR 대체 → 실패 시 중단(클럽명 미감지). 270,880 포커스 보정 없음(C07 탭 직후)"),
+        ("C", "C09", "탭(파트너명)", "-", f"{delay_autocomplete.get()}초", "tab"),
+        ("C", "C10", "1 입력(파트너명)", "-", f"{delay_autocomplete.get()}초", "챌린저/개나리: 건너뜀"),
+        ("C", "C11", "탭(파트너명)", "-", f"{delay_autocomplete.get()}초", "챌린저/개나리: 건너뜀"),
+        ("C", "C12", "연락처/입금자 입력", "DOM 우선", f"{delay_autocomplete.get()}초", "실패 시 키보드 폴백(0, 6229, 2975, 입금자명)"),
         ("C", "C99", "최종 Enter", "Enter", "즉시", "RECEIVE 모드일 때만"),
     ]
 
